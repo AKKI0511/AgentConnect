@@ -92,8 +92,15 @@ class _SessionAuthMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        path = scope.get("path") or ""
-        if not str(path).startswith(_HTTP_PREFIX) or path in _PUBLIC_PATHS:
+        raw_path = str(scope.get("path") or "")
+        root_path = str(scope.get("root_path") or "").rstrip("/")
+        if root_path and (
+            raw_path == root_path or raw_path.startswith(root_path + "/")
+        ):
+            path = raw_path[len(root_path) :] or "/"
+        else:
+            path = raw_path
+        if not path.startswith(_HTTP_PREFIX) or path in _PUBLIC_PATHS:
             await self.app(scope, receive, send)
             return
         headers = Headers(scope=scope)

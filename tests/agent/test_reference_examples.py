@@ -14,6 +14,7 @@ import agentconnect
 import agentconnect.agent as agent_api
 import agentconnect.agent.base as agent_base
 import agentconnect.agent.context as agent_context
+import agentconnect.agent.mcp as agent_mcp
 from agentconnect.agent.base import BaseAgent
 from agentconnect.agent.context import Context
 from agentconnect.team import Team
@@ -38,7 +39,7 @@ def _python_examples(obj: object) -> list[str]:
 
 
 def _documented_objects():
-    modules = (agentconnect, agent_api, agent_base, agent_context)
+    modules = (agentconnect, agent_api, agent_base, agent_context, agent_mcp)
     seen: set[int] = set()
     for module in modules:
         candidates = [module]

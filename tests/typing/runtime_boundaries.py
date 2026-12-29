@@ -2,6 +2,7 @@
 
 from typing import assert_type
 
+from agentconnect.agent import BaseAgent, TeamMcp
 from agentconnect.agent.session import Session, bind_transport
 from agentconnect.core.directory import DirectoryEntry, FindResult
 from agentconnect.core.operations import (
@@ -62,3 +63,14 @@ async def canonical_results(
     assert_type(await session.find("writing"), FindResult)
     assert_type(await operations.get_profile("token", "writer"), DirectoryEntry)
     assert_type(await session.get_entry("writer"), DirectoryEntry)
+
+
+def team_mcp_binding(agent: BaseAgent) -> TeamMcp:
+    mcp = agent.team_mcp()
+    assert_type(mcp, TeamMcp)
+    assert_type(mcp.url, str)
+    assert_type(mcp.address, str)
+    assert_type(mcp.current, bool)
+    assert_type(mcp.headers(), dict[str, str])
+    assert_type(mcp.bearer_env("TEAM_MCP_TOKEN"), dict[str, str])
+    return mcp

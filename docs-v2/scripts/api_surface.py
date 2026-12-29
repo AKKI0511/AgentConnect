@@ -12,6 +12,7 @@ PUBLIC_MODULES = frozenset(
         "agentconnect.agent.context",
         "agentconnect.agent.errors",
         "agentconnect.agent.identity",
+        "agentconnect.agent.mcp",
         "agentconnect.agent.tools",
         "agentconnect.cli",
         "agentconnect.config",
@@ -98,11 +99,12 @@ PUBLIC_MEMBERS = {
     "agentconnect.mcp.server": {"create_team_mcp"},
 }
 
-# Callers obtain these objects from handle, defer, or team_tools.
+# Callers obtain these objects from handle, defer, team_tools, or team_mcp.
 NO_PUBLIC_INIT = frozenset(
     {
         "agentconnect.agent.context.Context",
         "agentconnect.agent.context.DeferredReply",
+        "agentconnect.agent.mcp.TeamMcp",
         "agentconnect.agent.tools.TeamTools",
     }
 )

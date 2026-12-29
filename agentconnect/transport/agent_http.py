@@ -29,7 +29,7 @@ from agentconnect.core.operations import (
 )
 from agentconnect.core.ticket import Ticket, parse_ticket
 from agentconnect.core.primitives import Address, SessionToken, Uuid
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from pydantic import TypeAdapter
@@ -93,6 +93,51 @@ def normalize_runtime_url(url: str) -> str:
     if origin.endswith(AGENTCONNECT_V1):
         return origin
     return origin + AGENTCONNECT_V1
+
+
+def validate_mcp_url(url: str) -> str:
+    """Validate and canonicalize an HTTP(S) Streamable HTTP MCP endpoint URL.
+
+    Raises:
+        ValueError: `url` is not an absolute `http`/`https` URL without
+            embedded credentials, query string, fragment, or control characters.
+    """
+    if not isinstance(url, str):
+        raise ValueError("MCP endpoint URL must be a string")
+    raw = url.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(
+            "MCP endpoint URL must not contain whitespace or control characters"
+        )
+    parsed = urlsplit(raw)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("MCP endpoint URL must use http or https")
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError("MCP endpoint URL must include a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("MCP endpoint URL must not include embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("MCP endpoint URL must not include a query string or fragment")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("MCP endpoint URL has an invalid port") from exc
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+def derive_mcp_url(url: str) -> str:
+    """Return the Team MCP URL derived from a Runtime join target URL.
+
+    Uses the same normalized target as `HttpRuntimeTransport`, preserving any
+    base path and stripping an optional trailing `/agentconnect/v1`.
+
+    Raises:
+        ValueError: `url` is empty or does not yield a valid HTTP(S) MCP URL.
+    """
+    normalized = normalize_runtime_url(url)
+    base = normalized.removesuffix(AGENTCONNECT_V1)
+    return validate_mcp_url(f"{base}/mcp")
 
 
 class HttpRuntimeTransport:

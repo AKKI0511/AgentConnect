@@ -10,10 +10,12 @@ Context to ask another teammate while handling it.
 from agentconnect.agent.base import BaseAgent
 from agentconnect.agent.context import Context, DeferredReply
 from agentconnect.agent.errors import SessionError
+from agentconnect.agent.mcp import TeamMcp
 
 __all__ = [
     "BaseAgent",
     "Context",
     "DeferredReply",
     "SessionError",
+    "TeamMcp",
 ]

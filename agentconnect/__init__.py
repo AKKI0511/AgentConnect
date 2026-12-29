@@ -48,8 +48,8 @@ Examples:
     ```
 
 Call `leave` on each adapter when its connection is no longer needed.
-To let a model initiate collaboration, separately attach `team_tools`
-to its harness or connect the harness through MCP.
+To let a model initiate collaboration, attach `team_tools` for in-process
+tool callbacks or `team_mcp` for a Streamable HTTP MCP harness.
 """
 
 from typing import TYPE_CHECKING

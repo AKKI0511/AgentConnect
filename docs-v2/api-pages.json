@@ -9,6 +9,7 @@
       "api/agent-context",
       "api/agent-errors",
       "api/agent-identity",
+      "api/agent-mcp",
       "api/agent-tools"
     ]
   },

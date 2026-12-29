@@ -12,6 +12,7 @@ from typing import Optional, Protocol, TypeGuard, runtime_checkable
 from agentconnect.agent.context import Context
 from agentconnect.agent.errors import SessionError
 from agentconnect.agent.identity import load_or_create_identity
+from agentconnect.agent.mcp import TeamMcp, _bind_team_mcp
 from agentconnect.agent.session import Session
 from agentconnect.agent.tools import TeamTools
 from agentconnect.core.address import parse_agent_name
@@ -506,14 +507,27 @@ class BaseAgent:
         through your harness's tool interface. Calling `team_tools`
         before `join` is safe; handlers need a live connection.
         `ask` and `get_result` return JSON with `ticket_id`. Read
-        `content` only when `state` is `completed`. An MCP client
-        connects to `{origin}/mcp`. `agentconnect.agent.tools`
-        documents extra `Tool` callables.
+        `content` only when `state` is `completed`. For a trusted
+        harness that connects over Streamable HTTP MCP, use `team_mcp`.
+        `agentconnect.agent.tools` documents extra `Tool` callables.
 
         Returns:
             A `TeamTools` sequence.
         """
         return TeamTools(self._require_session)
+
+    def team_mcp(self) -> TeamMcp:
+        """Return connection details for a trusted MCP harness to act as this Agent.
+
+        Join by URL or serve the embedded Team over HTTP. Call this method
+        for each new or resumed turn to reuse the current Session.
+        For in-process callbacks, use [`team_tools`][agentconnect.agent.base.BaseAgent.team_tools].
+
+        Raises:
+            SessionError: `unauthorized` if the Agent has no active Session,
+                or `unavailable` if the Team has no HTTP MCP endpoint.
+        """
+        return _bind_team_mcp(self)
 
     async def handle(self, message: MailboxMessage, ctx: Context) -> object:
         """Handle one Delivery. Override this.

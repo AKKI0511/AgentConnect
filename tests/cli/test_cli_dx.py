@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -83,13 +84,18 @@ def _wait_cli(
 
 
 def test_help_lists_result_and_wait() -> None:
-    help_text = run_cli("--help").stdout
-    assert "result" in help_text
-    up_help = run_cli("up", "--help").stdout
+    def help_text(*args: str) -> str:
+        result = run_cli(*args, "--help")
+        assert result.returncode == 0, result.stderr
+        # Colored help can style the two dashes of a long option separately.
+        return re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+
+    assert "result" in help_text()
+    up_help = help_text("up")
     assert "--wait" in up_help
     assert "--replace" in up_help
     assert "--preview" in up_help
-    watch_help = run_cli("watch", "--help").stdout
+    watch_help = help_text("watch")
     assert "--agent" in watch_help
     assert "--verbose" in watch_help
     assert "--json" in watch_help

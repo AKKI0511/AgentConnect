@@ -29,6 +29,7 @@ def test_help_lists_m8_commands() -> None:
         "trace",
         "watch",
         "doctor",
+        "result",
     ):
         assert name in p.stdout
 

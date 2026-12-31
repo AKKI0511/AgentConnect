@@ -38,6 +38,7 @@ def write_state(
     url: str,
     team: str,
     created: Optional[str] = None,
+    launch: Optional[str] = None,
 ) -> Path:
     """Record the running Team for this configuration."""
     resolved = config_path.resolve()
@@ -52,6 +53,8 @@ def write_state(
     }
     if token:
         payload["created"] = token
+    if launch:
+        payload["launch"] = launch
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
@@ -65,6 +68,7 @@ def publish_state(
     url: str,
     team: str,
     created: str,
+    launch: Optional[str] = None,
 ) -> Path:
     """Write launch state if the previous record is gone or was reused.
 
@@ -76,7 +80,14 @@ def publish_state(
         existing = read_state(config_path)
         if existing:
             _require_replaceable(existing, pid=pid, created=created)
-        return write_state(config_path, pid=pid, url=url, team=team, created=created)
+        return write_state(
+            config_path,
+            pid=pid,
+            url=url,
+            team=team,
+            created=created,
+            launch=launch,
+        )
 
 
 def _require_replaceable(

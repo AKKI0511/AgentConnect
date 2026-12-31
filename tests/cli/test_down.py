@@ -44,16 +44,16 @@ def test_failed_stop_keeps_state_and_is_nonzero(tmp_path: Path, monkeypatch) -> 
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
-        "agentconnect.cli.main.inspect_process", lambda pid: ("live", "t0")
+        "agentconnect.cli.launch.inspect_process", lambda pid: ("live", "t0")
     )
     monkeypatch.setattr(
-        "agentconnect.cli.main.is_owned_team_process", lambda state, path: True
+        "agentconnect.cli.launch.is_owned_team_process", lambda state, path: True
     )
 
     def boom(pid: int, created: str) -> None:
         raise RuntimeError("taskkill failed")
 
-    monkeypatch.setattr("agentconnect.cli.main.terminate_pid", boom)
+    monkeypatch.setattr("agentconnect.cli.launch.terminate_pid", boom)
     result = CliRunner().invoke(app, ["down"])
     combined = result.stdout + result.output
     assert result.exit_code != 0
@@ -198,7 +198,7 @@ def test_unreadable_identity_is_not_treated_as_dead(
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
-        "agentconnect.cli.main.inspect_process", lambda pid: ("unknown", None)
+        "agentconnect.cli.launch.inspect_process", lambda pid: ("unknown", None)
     )
     result = CliRunner().invoke(app, ["down"])
     combined = result.stdout + result.output

@@ -345,6 +345,9 @@ class Team:
         self._work_waiters: dict[str, list[asyncio.Event]] = {}
         self._sse_subscribers: dict[str, list[asyncio.Queue[JsonObject | None]]] = {}
         self._trace_subscribers: list[tuple[str, asyncio.Queue[JsonObject | None]]] = []
+        self._local_activity: (
+            Callable[[Mapping[str, Any], Mapping[str, Any] | None], None] | None
+        ) = None
         self._session_tokens_by_member: dict[str, set[str]] = {}
         self._sweep_task: Optional[asyncio.Task[None]] = None
         self._http_server: UvicornServer | None = None
@@ -514,7 +517,9 @@ class Team:
                 except asyncio.QueueFull:
                     pass
 
-    def _publish_trace_events(self, events: Sequence[dict[str, Any]]) -> None:
+    def _publish_trace_events(
+        self, events: Sequence[dict[str, Any]], message: Mapping[str, Any] | None = None
+    ) -> None:
         """Notify watchers of Trace events already committed to the store."""
         for stored in events:
             for _token, queue in list(self._trace_subscribers):
@@ -523,15 +528,20 @@ class Team:
                 except asyncio.QueueFull:
                     pass
 
+            if self._local_activity is not None:
+                try:
+                    self._local_activity(
+                        stored,
+                        message if stored["type"] in {"accepted", "replied"} else None,
+                    )
+                except Exception:
+                    self._local_activity = None
+
     async def _record_trace(self, event: dict[str, Any]) -> None:
         """Persist one Trace event and notify watch subscribers."""
         store = self._ensure_started()
         stored = await trace_mod.append_event(store, event)
-        for _token, queue in list(self._trace_subscribers):
-            try:
-                queue.put_nowait(stored)
-            except asyncio.QueueFull:
-                pass
+        self._publish_trace_events([stored])
 
     async def _wait_for_work(self, session_token: str, timeout: float = 30.0) -> bool:
         """Block until this Session's Mailbox has leaseable work, or timeout.
@@ -2119,7 +2129,7 @@ class Team:
             hold["acquired"] = True
             hold["name"] = sender_membership_id
         self._signal_work(recipient_name)
-        self._publish_trace_events(accepted.events)
+        self._publish_trace_events(accepted.events, message)
         if collect == "wait" and hold.get("acquired") and deadline_dt is not None:
             return result, (message_id, deadline_dt)
         return result, None
@@ -2881,7 +2891,9 @@ class Team:
             if accepted.promoted:
                 self._signal_work(session["membership_name"])
             self._notify(next_ticket["id"])
-            self._publish_trace_events(accepted.events)
+            self._publish_trace_events(
+                accepted.events, None if accepted.replay else reply_message
+            )
             return ReplyResult.model_validate(
                 projection_mod.public_ticket_result(accepted.result)
             )

@@ -1,53 +1,85 @@
 # AgentConnect CLI
 
-The `agentconnect` program starts a Team and talks to it as the reserved
-`operator` Membership. The command set is a subset of the SDK and of
-Team MCP. `up` starts the Runtime from `agentconnect.toml` or
-`[tool.agentconnect]` in `pyproject.toml`, then constructs and joins
-the hosted Agents. The other commands call that Runtime over loopback
-HTTP.
+Start a local Team and send it a request from one terminal. The CLI
+uses the shared local `operator` identity.
 
 ```bash
 agentconnect init
-agentconnect up
+agentconnect up --wait
+agentconnect ask assistant "What can you do?"
 ```
 
-In another terminal:
+`up --wait` returns when the Runtime is responding and the configured
+agents are online. The background Team keeps running. A successful
+start does not test model credentials.
+
+After changing the Team file or an agent, reload the project from
+the same terminal with `agentconnect up --wait --replace`. Replacement
+restarts the whole Team and loses in-memory state. It refuses visible
+pending work. New work can still arrive between the check and shutdown.
+
+For live activity in the foreground, run `agentconnect up` instead of
+`up --wait`. Send work from another terminal or a desktop MCP client.
+Ctrl+C stops the foreground Team. On a running Team, `agentconnect watch`
+shows new activity until Ctrl+C, which only stops watching.
 
 ```bash
 agentconnect status
 agentconnect find "someone who can draft a summary"
-agentconnect ask assistant "What can you do?"
-agentconnect trace <trace-id>
+agentconnect watch --agent assistant
 ```
+
+If `ask` returns an open Ticket, use `agentconnect result TICKET_ID --wait`
+with the printed ID. Use `agentconnect trace TRACE_ID` for one recorded
+timeline. Stop the background Team with `agentconnect down`.
 
 ## Commands
 
-- `init` — write `agentconnect.toml`, `agents/assistant.py`, and `tools/shared.py`
-- `up` / `down` — start or stop the Team and hosted Agents
-- `status` — members, kind, online state, Agent mailbox depths, open tickets
-- `token issue` / `token revoke` — join credentials
-- `find` — Directory search
-- `ask` — send reply-expected work and wait; the wait can end with an open Ticket
-- `trace` — print the timeline for one causal operation
-- `watch` — print new Trace events
-- `doctor` — Team file, selected origin, and Runtime access
-- `version` — package version
+- `init` - write `agentconnect.toml`, `agents/assistant.py`, and `tools/shared.py`
+- `up` / `down` - start or stop the Team and hosted Agents
+- `status` - members, kind, online state, Agent mailbox depths, open tickets
+- `token issue` / `token revoke` - join credentials
+- `find` - Directory search
+- `ask` - send reply-expected work and wait; the wait can end with an open Ticket
+- `result` - read an existing Ticket; `--wait` polls with a finite budget and does not resend
+- `trace` - print the timeline for one causal operation
+- `watch` - compact live activity; `--agent NAME` filters either endpoint; `--json` writes JSON Lines
+- `doctor` - Team file, selected origin, and Runtime access
+- `version` - package version
 
-`up --detach` starts the process and returns before the Runtime is
-ready. `down` stops only the process this CLI started for the selected
-Team file. If `down` cannot confirm that ownership, it leaves the
-process and the saved record alone. `up` prints the Team file it
-selected and refuses while that record still belongs to a live process.
+`up --detach` starts in the background without waiting for readiness.
+Ordinary `up` never replaces a live process. `down` and `up --replace`
+stop only the process this CLI can identify as its own for the selected
+Team file.
 
-`--url` points any command at a Runtime that is already serving. `--file`
+`--url` points a client command at a Runtime that is already serving. `--file`
 selects a Team file. Precedence is `--url`, then `--file`, then saved
 state, then the nearest discovered Team file, then
 `http://127.0.0.1:9000`. A missing or invalid `--file` fails; it does
 not fall back to another Team.
 
-`--json` prints machine-readable output on `status`, `find`,
-`ask`, `trace`, and `token issue`.
+`up --preview` is foreground-only trusted local diagnostics. It prints
+a short sanitized excerpt under matching events for this launch's hosted
+members and the operator. It refuses pipes, detach, JSON, remote hosts,
+and shared stores. Use it only with trusted participants on a local
+in-memory Team with join authentication. Filtering can miss secrets.
+Terminal history and recording software may retain text. Trace events
+contain no message bodies.
+
+## Automation
+
+Add `--json` to `up --wait`, `down`, `status`, `find`, `ask`, `result`,
+`trace` or `token issue` for a JSON document on stdout. Runtime failures
+return a nonzero exit code with a JSON error. A successful `ask` reports
+the submission outcome. Check `ticket.state` for completion.
+
+`result` exits zero only for a completed Ticket. Its 35-second local
+wait can end with an open Ticket. Read it again with the same ID.
+
+`watch --json` writes one event per line. Wait for the subscription
+notice on stderr before sending work. The live feed is best effort and
+has no replay. For a human view with lease and Ticket details, use
+`watch --verbose`. Set `NO_COLOR` to disable terminal colors.
 
 ## Team files
 

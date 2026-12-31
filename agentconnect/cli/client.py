@@ -27,6 +27,7 @@ from agentconnect.core.operations import (
     SendResult,
     parse_send_result,
 )
+from agentconnect.core.ticket import Ticket, parse_ticket
 from uuid import uuid4
 
 import httpx
@@ -133,6 +134,10 @@ class RuntimeClient:
             timeout = max(timeout, DEFAULT_TIMEOUT)
         return _parse(parse_send_result, self._post("/messages", body, timeout=timeout))
 
+    def get_result(self, ticket_id: str) -> Ticket:
+        """GET /tickets/{ticket_id} as the loopback operator."""
+        return _parse(parse_ticket, self._get(f"/tickets/{ticket_id}"))
+
     def get_trace(self, trace_id: str) -> TraceResult:
         """GET /traces/{trace_id}."""
         return _parse(
@@ -168,7 +173,9 @@ class RuntimeClient:
             return
         self._raise(response)
 
-    def watch(self) -> Iterator[JsonObject]:
+    def watch(
+        self, *, on_ready: Callable[[], None] | None = None
+    ) -> Iterator[JsonObject]:
         """Yield Trace events from GET /traces/events."""
         try:
             stream = self._client.stream(
@@ -186,6 +193,8 @@ class RuntimeClient:
                 if response.status_code != 200:
                     response.read()
                     self._raise(response)
+                if on_ready is not None:
+                    on_ready()
                 current_event = "message"
                 data_lines: list[str] = []
                 for line in response.iter_lines():

@@ -7,8 +7,10 @@ reserved `operator` Membership.
 
     agentconnect init
     agentconnect up
+    agentconnect up --wait
     agentconnect find "someone who can draft a summary"
     agentconnect ask writer "Draft two paragraphs"
+    agentconnect result <ticket-id> --wait
     agentconnect trace <trace-id>
 """
 
@@ -17,32 +19,56 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import subprocess
+import queue
 import sys
+import threading
 import traceback
+import time
+from typing import Any, Mapping
+from uuid import UUID
+import math
 from pathlib import Path
-from typing import Annotated, NoReturn, Optional, TypedDict
+from typing import Annotated, NoReturn, Optional
 
 import typer
 
 from agentconnect import __version__
-from agentconnect.cli import doctor as doctor_cmds
 from agentconnect.agent import BaseAgent
-from agentconnect.core.base import JsonValue, dump_public
-from collections.abc import Mapping
-
+from agentconnect.cli import doctor as doctor_cmds
+from agentconnect.cli.activity import ActivityPrinter
 from agentconnect.cli.client import RuntimeClient
 from agentconnect.cli.hosting import (
     construct_hosted_agent,
     ensure_import_path,
     team_from_config,
 )
+from agentconnect.cli.launch import (
+    LAUNCH_KEY_ENV,
+    LaunchError,
+    replace_owned,
+    stop_owned,
+    spawn_detached,
+    wait_until_ready,
+)
 from agentconnect.cli.origin import resolve_runtime_origin
+from agentconnect.cli.output import (
+    emit_json,
+    enable_windows_vt,
+    fail,
+    fail_error,
+    progress,
+    sanitize_field,
+    use_color,
+)
+from agentconnect.cli.preview import (
+    local_preview,
+    PreviewError,
+    allowed_membership_ids,
+    refuse_preview,
+)
 from agentconnect.cli.process import (
-    inspect_process,
     is_owned_team_process,
     process_created_token,
-    terminate_pid,
 )
 from agentconnect.cli.state import (
     clear_owned_state,
@@ -62,17 +88,23 @@ from agentconnect.config.loaders import (
     load_selected_team,
 )
 from agentconnect.config.models import HostedAgentConfig, TeamConfig
+from agentconnect.core.base import JsonValue
+from agentconnect.core.ticket import Ticket
 from agentconnect.team.errors import TeamError
+from agentconnect.team.runtime import Team
 
 app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
-    help="Start a Team and talk to it as a person.",
+    help="Start a Team, send work, and follow agent activity. Start with init, then up --wait.",
 )
+
+_RESULT_WAIT_SECONDS = 35.0
+_RESULT_POLL_SECONDS = 0.25
 
 
 def _die(message: str, code: int = 1) -> NoReturn:
-    typer.echo(message, err=True)
+    progress(message)
     raise typer.Exit(code=code)
 
 
@@ -94,22 +126,6 @@ def _die_startup(config_path: Path, exc: BaseException) -> NoReturn:
     _die(f"{config_path}: {_concise(exc)}")
 
 
-class _LaunchOptions(TypedDict, total=False):
-    cwd: str
-    creationflags: int
-    start_new_session: bool
-
-
-def _emit(data: object, *, as_json: bool) -> None:
-    if as_json:
-        typer.echo(json.dumps(dump_public(data), indent=2))
-        return
-    if isinstance(data, str):
-        typer.echo(data)
-        return
-    typer.echo(json.dumps(dump_public(data), indent=2))
-
-
 def _resolve_url(
     url: Optional[str],
     *,
@@ -119,7 +135,7 @@ def _resolve_url(
     try:
         return resolve_runtime_origin(url=url, file=file, start=root)
     except (FileNotFoundError, ValueError, OSError) as exc:
-        _die_exc(exc)
+        raise TeamError("invalid_request", _concise(exc)) from exc
 
 
 def _client(
@@ -128,11 +144,14 @@ def _client(
     file: Optional[Path] = None,
     timeout: float = 35.0,
 ) -> RuntimeClient:
-    return RuntimeClient(_resolve_url(url, file=file), timeout=timeout)
+    try:
+        return RuntimeClient(_resolve_url(url, file=file), timeout=timeout)
+    except ValueError as exc:
+        raise TeamError("invalid_request", "Expected an HTTP Runtime URL") from exc
 
 
-def _handle_team_error(exc: TeamError) -> NoReturn:
-    _die(f"{exc.code}: {exc.message}")
+def _handle_team_error(exc: TeamError, *, as_json: bool = False) -> NoReturn:
+    fail_error(exc, as_json=as_json)
 
 
 @app.command("version")
@@ -222,7 +241,9 @@ def init(
         assistant_py.write_text(ASSISTANT_PY, encoding="utf-8")
         typer.echo(f"Wrote {toml_path}")
         typer.echo(f"Wrote {assistant_py}")
-    typer.echo("Next: agentconnect up")
+    typer.echo(
+        "Next: agentconnect up --wait (background) or agentconnect up (live activity)"
+    )
 
 
 @app.command("up")
@@ -235,41 +256,93 @@ def up(
         ),
     ] = None,
     detach: Annotated[
-        bool, typer.Option("--detach", help="Start in the background.")
+        bool,
+        typer.Option(
+            "--detach", help="Start in the background and return immediately."
+        ),
+    ] = False,
+    wait: Annotated[
+        bool,
+        typer.Option(
+            "--wait",
+            help="Start in the background and wait until this launch is ready.",
+        ),
+    ] = False,
+    replace: Annotated[
+        bool,
+        typer.Option(
+            "--replace",
+            help="Stop the CLI-owned Team for this file, then start from current files.",
+        ),
+    ] = False,
+    preview: Annotated[
+        bool,
+        typer.Option(
+            "--preview",
+            help="Foreground only. Print short local message text under matching events.",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print JSON. Requires --wait.")
     ] = False,
 ) -> None:
     """Start the Team and its hosted Agents from a Team file.
 
-    Foreground `up` binds loopback HTTP, joins hosted Agents, and blocks
-    until interrupted. `--detach` starts a background process and
-    returns immediately. It does not wait until the Runtime is serving.
-    Run `agentconnect status` after it binds.
+    Foreground `up` binds loopback HTTP, joins hosted Agents, prints a
+    readiness summary, and streams compact live activity until
+    interrupted. `--detach` starts a background process and returns
+    before the Runtime is ready. `--wait` also starts in the background
+    but waits until this launch is ready. `--replace` is the only way
+    `up` will stop a Team this CLI started for the same file.
 
     Examples:
         ```bash
         agentconnect up
-        agentconnect up --detach
+        agentconnect up --wait --json
+        agentconnect up --wait --replace
+        agentconnect up --preview
         ```
     """
+    if as_json and not wait:
+        fail("--json on up requires --wait", code="invalid_request", as_json=True)
+    if wait:
+        detach = True
     root = Path.cwd()
     try:
         config_path, config = load_selected_team(file, start=root)
     except FileNotFoundError:
-        _die("Team file was not found. Run 'agentconnect init'.")
-    except (ValueError, OSError) as exc:
-        _die_exc(exc)
-    typer.echo(f"using {config_path}")
-    existing = read_state(config_path)
-    if existing and is_owned_team_process(existing, config_path):
-        _die(
-            f"Team {config.team} already running at {existing.get('url')} "
-            f"(pid {existing.get('pid')})"
+        fail(
+            "Team file was not found. Run 'agentconnect init'.",
+            code="not_found",
+            as_json=as_json,
         )
+    except (ValueError, OSError) as exc:
+        fail(_concise(exc), code="invalid_request", as_json=as_json)
+    if preview:
+        try:
+            refuse_preview(config, detach=detach, wait=wait, as_json=as_json)
+        except PreviewError as exc:
+            fail(str(exc), code="invalid_request", as_json=as_json)
+    if not as_json:
+        progress(f"using {config_path}")
+    if replace:
+        try:
+            replace_owned(config_path, warn=progress)
+        except LaunchError as exc:
+            fail(str(exc), code=exc.code, as_json=as_json)
+    else:
+        existing = read_state(config_path)
+        if existing and is_owned_team_process(existing, config_path):
+            fail(
+                f"Team {config.team} already running at {existing.get('url')} "
+                f"(pid {existing.get('pid')}). Use 'agentconnect watch' or 'agentconnect up --wait --replace' after edits.",
+                as_json=as_json,
+            )
     if detach:
-        _spawn_detached(config_path)
+        _run_detached(config_path, config, wait=wait, as_json=as_json)
         return
     try:
-        asyncio.run(_run_up(config, config_path))
+        asyncio.run(_run_up(config, config_path, preview=preview))
     except KeyboardInterrupt:
         raise typer.Exit(code=0)
     except (SystemExit, typer.Exit):
@@ -278,7 +351,66 @@ def up(
         _die_startup(config_path, exc)
 
 
-async def _run_up(config: TeamConfig, config_path: Path) -> None:
+def _run_detached(
+    config_path: Path,
+    config: TeamConfig,
+    *,
+    wait: bool,
+    as_json: bool,
+) -> None:
+    try:
+        child, launch_key = spawn_detached(config_path)
+    except OSError as exc:
+        fail(_concise(exc), code="unavailable", as_json=as_json)
+    if not wait:
+        typer.echo(
+            "starting Team in the background. Check readiness with agentconnect status"
+        )
+        return
+    if not as_json:
+        progress(
+            f"Starting {config.team} in the background and waiting for hosted agents..."
+        )
+    try:
+        ready = wait_until_ready(config_path, config, child, launch_key=launch_key)
+    except LaunchError as exc:
+        fail(str(exc), code=exc.code, as_json=as_json)
+    except KeyboardInterrupt:
+        fail(
+            "Stopped waiting. Startup may continue. Check agentconnect status.",
+            as_json=as_json,
+            exit_code=130,
+        )
+    if as_json:
+        emit_json(ready)
+        return
+    printer = ActivityPrinter(
+        team=str(ready["team"]),
+        origin=str(ready["url"]),
+        color=use_color(stream=sys.stdout),
+    )
+    typer.echo(
+        printer.format_header(
+            [
+                {"kind": "agent", "online": True, "name": name}
+                for name in ready["online"]
+            ],
+            expected=len(config.agents),
+        ),
+        color=printer.color,
+    )
+    progress(
+        "Ready. Use agentconnect watch for live activity or agentconnect down to stop."
+    )
+
+
+async def _run_up(
+    config: TeamConfig,
+    config_path: Path,
+    *,
+    preview: bool = False,
+) -> None:
+    launch_key = os.environ.pop(LAUNCH_KEY_ENV, None)
     try:
         ensure_import_path(config_path.parent)
         team = team_from_config(config)
@@ -323,15 +455,17 @@ async def _run_up(config: TeamConfig, config_path: Path) -> None:
                 url=url,
                 team=config.team,
                 created=created,
+                launch=launch_key,
             )
         except RuntimeError as exc:
             _die_startup(config_path, exc)
         published = created
-        typer.echo(f"team {config.team} at {url}")
-        typer.echo(f"mcp  {url}/mcp")
-        while True:
-            await asyncio.sleep(1)
+        if launch_key:
+            await asyncio.Event().wait()
+        else:
+            await _live_foreground(team, config, url, joined, preview=preview)
     finally:
+        team._local_activity = None
         for agent in joined:
             leave = getattr(agent, "leave", None)
             if leave is not None:
@@ -344,25 +478,57 @@ async def _run_up(config: TeamConfig, config_path: Path) -> None:
             clear_owned_state(config_path, pid=pid, created=published)
 
 
-def _spawn_detached(config_path: Path) -> None:
-    command = [
-        sys.executable,
-        "-m",
-        "agentconnect.cli",
-        "up",
-        "--file",
-        str(config_path.resolve()),
-    ]
-    kwargs: _LaunchOptions = {"cwd": str(config_path.parent)}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = (
-            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+async def _live_foreground(
+    team: Team, config: TeamConfig, url: str, hosted: list[BaseAgent], *, preview: bool
+) -> None:
+    enable_windows_vt()
+    snapshot = await team.status(await team.ensure_operator_session())
+    printer = ActivityPrinter(
+        team=config.team, origin=url, color=use_color(stream=sys.stdout)
+    )
+    allowed = await allowed_membership_ids(team, hosted) if preview else frozenset()
+    display: asyncio.Queue[tuple[Mapping[str, Any], str]] = asyncio.Queue(maxsize=256)
+    lost = 0
+
+    def observe(event: Mapping[str, Any], message: Mapping[str, Any] | None) -> None:
+        nonlocal lost
+        if display.full():
+            lost += 1
+            return
+        display.put_nowait((event, local_preview(message, allowed) if allowed else ""))
+
+    team._local_activity = observe
+    if preview:
+        progress(
+            "Local previews on. Terminal history, sharing and recording can expose message text."
         )
-    else:
-        kwargs["start_new_session"] = True
-    subprocess.Popen(command, **kwargs)
-    typer.echo("starting Team in the background")
-    typer.echo("run agentconnect status after it binds")
+    typer.echo(
+        printer.format_header(
+            [m.model_dump() for m in snapshot.members], expected=len(config.agents)
+        ),
+        color=printer.color,
+    )
+    progress(
+        "Live activity. Ctrl+C stops this Team. Use another terminal to send work."
+    )
+    while True:
+        try:
+            event, text = await asyncio.wait_for(display.get(), timeout=0.5)
+        except asyncio.TimeoutError:
+            lines = printer.flush_burst()
+        else:
+            lines = printer.lines_for_event(event, text)
+        if lost:
+            lines.insert(0, f"  {lost} events skipped (display busy)")
+            lost = 0
+        if lines:
+            try:
+                await asyncio.to_thread(
+                    typer.echo, "\n".join(lines), color=printer.color
+                )
+            except OSError:
+                team._local_activity = None
+                await asyncio.Event().wait()
 
 
 @app.command("down")
@@ -371,6 +537,7 @@ def down(
         Optional[Path],
         typer.Option("--file", help="Team file. Overrides saved state and discovery."),
     ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
 ) -> None:
     """Stop the process this CLI started for the selected Team file.
 
@@ -383,41 +550,19 @@ def down(
         agentconnect down
         ```
     """
-    root = Path.cwd()
     try:
-        config_path, _config = load_selected_team(file, start=root)
+        config_path, _ = load_selected_team(file, start=Path.cwd())
+        stop_owned(config_path)
     except FileNotFoundError:
-        _die("no running Team in this directory")
+        fail("no running Team in this directory", code="not_found", as_json=as_json)
     except (ValueError, OSError) as exc:
-        _die_exc(exc)
-    state = read_state(config_path)
-    if state is None or not isinstance(state.get("pid"), int):
-        _die(f"no running Team for {config_path}")
-    pid = state["pid"]
-    assert isinstance(pid, int)
-    if pid == os.getpid():
-        _die("refusing to stop the current process")
-    recorded = state.get("created")
-    recorded_token = recorded if isinstance(recorded, str) and recorded else None
-    status, _live = inspect_process(pid)
-    if status == "dead":
-        clear_owned_state(config_path, pid=pid, created=recorded_token)
+        fail(_concise(exc), code="invalid_request", as_json=as_json)
+    except LaunchError as exc:
+        fail(str(exc), code=exc.code, as_json=as_json)
+    if as_json:
+        emit_json({"stopped": True, "config_file": str(config_path)})
+    else:
         typer.echo("stopped")
-        return
-    if not is_owned_team_process(state, config_path):
-        if status == "unknown" or recorded_token is None:
-            _die("cannot verify process identity; not killed")
-        _die(f"pid {pid} is not the Team started from {config_path}; not killed")
-    if recorded_token is None:
-        _die("cannot verify process identity; not killed")
-    try:
-        terminate_pid(pid, recorded_token)
-    except Exception as exc:
-        _die_exc(exc)
-    if inspect_process(pid)[0] != "dead":
-        _die(f"pid {pid} is still running")
-    clear_owned_state(config_path, pid=pid, created=recorded_token)
-    typer.echo("stopped")
 
 
 @app.command("status")
@@ -450,9 +595,9 @@ def status(
         with _client(url, file=file) as client:
             snapshot = client.status()
     except TeamError as exc:
-        _handle_team_error(exc)
+        _handle_team_error(exc, as_json=as_json)
     if as_json:
-        _emit(snapshot, as_json=True)
+        emit_json(snapshot)
         return
     typer.echo(
         f"{snapshot['team_name']}  persistence={snapshot['persistence']}  "
@@ -515,9 +660,9 @@ def token_issue(
                 name=name, agent_did=did, ttl_seconds=ttl, single_use=single_use
             )
     except TeamError as exc:
-        _handle_team_error(exc)
+        _handle_team_error(exc, as_json=as_json)
     if as_json:
-        _emit(issued, as_json=True)
+        emit_json(issued)
         return
     typer.echo(issued["token"])
     typer.echo(f"expires_at {issued['expires_at']}")
@@ -559,7 +704,7 @@ def find(
         Optional[Path],
         typer.Option("--file", help="Team file. Overrides saved state and discovery."),
     ] = None,
-    as_json: Annotated[bool, typer.Option("--json")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
 ) -> None:
     """Search this Team's Directory.
 
@@ -575,9 +720,9 @@ def find(
         with _client(url, file=file) as client:
             result = client.find(query, limit=limit)
     except TeamError as exc:
-        _handle_team_error(exc)
+        _handle_team_error(exc, as_json=as_json)
     if as_json:
-        _emit(result, as_json=True)
+        emit_json(result)
         return
     matches = result.get("matches") or []
     if not matches:
@@ -585,7 +730,7 @@ def find(
         return
     for match in matches:
         summary = match.get("summary") or ""
-        typer.echo(f"{match['address']}  {summary}")
+        typer.echo(f"{match['address']}  {sanitize_field(summary, limit=400)}")
 
 
 @app.command("ask")
@@ -604,12 +749,13 @@ def ask(
         Optional[Path],
         typer.Option("--file", help="Team file. Overrides saved state and discovery."),
     ] = None,
-    as_json: Annotated[bool, typer.Option("--json")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
 ) -> None:
     """Send reply-expected work and wait for the Ticket.
 
     The wait can end with an open Ticket. This command does not send the
-    request again to collect a later reply.
+    request again to collect a later reply. Use `result` with the Ticket
+    id to collect it.
 
     Content that looks like JSON is parsed as JSON. `--deadline` is
     seconds until the Ticket expires; omit it to use the Runtime work
@@ -621,6 +767,12 @@ def ask(
         agentconnect ask writer "Draft two paragraphs"
         ```
     """
+    if deadline is not None and (not math.isfinite(deadline) or deadline <= 0):
+        fail(
+            "--deadline requires a positive number of seconds",
+            code="invalid_request",
+            as_json=as_json,
+        )
     content: JsonValue = question
     stripped = question.strip()
     if stripped[:1] in "{[":
@@ -634,11 +786,17 @@ def ask(
         ) as client:
             result = client.ask(address, content, deadline_seconds=deadline)
     except TeamError as exc:
-        _handle_team_error(exc)
+        _handle_team_error(exc, as_json=as_json)
+    except OverflowError:
+        fail(
+            "--deadline exceeds the supported date range",
+            code="invalid_request",
+            as_json=as_json,
+        )
     message = result.get("message") or {}
     ticket = result.get("ticket") or {}
     if as_json:
-        _emit(result, as_json=True)
+        emit_json(result)
         return
     trace_id = message.get("trace_id")
     if trace_id:
@@ -650,9 +808,87 @@ def ask(
         typer.echo(json.dumps(ticket["response"].get("content"), indent=2))
     elif ticket.get("error"):
         error = ticket["error"]
-        typer.echo(f"{error.get('code')}: {error.get('message')}")
+        typer.echo(
+            f"{error.get('code')}: {sanitize_field(error.get('message'), limit=500)}"
+        )
     elif result.get("status") == "accepted":
         typer.echo("accepted")
+    if state == "open" and ticket.get("id"):
+        typer.echo(f"agentconnect result {ticket['id']} --wait")
+
+
+@app.command("result")
+def result_cmd(
+    ticket_id: Annotated[str, typer.Argument(help="Ticket id from ask or a Message.")],
+    wait: Annotated[
+        bool,
+        typer.Option(
+            "--wait",
+            help="Poll this Ticket until it is terminal or the local wait budget ends.",
+        ),
+    ] = False,
+    url: Annotated[Optional[str], typer.Option("--url")] = None,
+    file: Annotated[
+        Optional[Path],
+        typer.Option("--file", help="Team file. Overrides saved state and discovery."),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
+) -> None:
+    """Read a Ticket this operator already requested.
+
+    Does not send the work again. `--wait` uses a finite budget and paced
+    reads. Interruption or a local timeout leaves the job running.
+
+    Examples:
+        ```bash
+        agentconnect result TICKET_ID
+        agentconnect result TICKET_ID --wait --json
+        ```
+    """
+    try:
+        ticket_id = str(UUID(ticket_id))
+    except ValueError:
+        fail("Use the Ticket UUID from ask.", code="invalid_request", as_json=as_json)
+    try:
+        with _client(url, file=file) as client:
+            ticket = _collect_ticket(client, ticket_id, wait=wait)
+    except KeyboardInterrupt:
+        fail(
+            f"Stopped waiting. Check agentconnect result {ticket_id} --wait.",
+            as_json=as_json,
+            exit_code=130,
+        )
+    except TeamError as exc:
+        _handle_team_error(exc, as_json=as_json)
+    if as_json:
+        emit_json(ticket)
+    else:
+        _print_ticket(ticket)
+        if ticket.state == "open":
+            typer.echo(f"agentconnect result {ticket.id} --wait")
+    if ticket.state != "completed":
+        raise typer.Exit(code=1)
+
+
+def _collect_ticket(client: RuntimeClient, ticket_id: str, *, wait: bool) -> Ticket:
+    ticket = client.get_result(ticket_id)
+    if not wait or ticket.state != "open":
+        return ticket
+    deadline = time.monotonic() + _RESULT_WAIT_SECONDS
+    while time.monotonic() < deadline and ticket.state == "open":
+        time.sleep(_RESULT_POLL_SECONDS)
+        ticket = client.get_result(ticket_id)
+    return ticket
+
+
+def _print_ticket(ticket: Ticket) -> None:
+    typer.echo(f"ticket {ticket.id} {ticket.state}")
+    if ticket.state == "completed":
+        typer.echo(json.dumps(ticket.content, indent=2))
+        return
+    error = getattr(ticket, "error", None)
+    if error is not None:
+        typer.echo(f"{error.code}: {sanitize_field(error.message, limit=500)}")
 
 
 @app.command("trace")
@@ -663,7 +899,7 @@ def trace_cmd(
         Optional[Path],
         typer.Option("--file", help="Team file. Overrides saved state and discovery."),
     ] = None,
-    as_json: Annotated[bool, typer.Option("--json")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON.")] = False,
 ) -> None:
     """Print the timeline for one causal operation.
 
@@ -679,70 +915,114 @@ def trace_cmd(
         with _client(url, file=file) as client:
             result = client.get_trace(trace_id)
     except TeamError as exc:
-        _handle_team_error(exc)
+        _handle_team_error(exc, as_json=as_json)
     if as_json:
-        _emit(result, as_json=True)
+        emit_json(result)
         return
+    printer = ActivityPrinter(
+        team="",
+        origin=client.origin,
+        verbose=True,
+        color=use_color(stream=sys.stdout),
+    )
     typer.echo(f"trace {result['trace_id']}")
-    for event in result.get("events") or []:
-        _print_trace_event(event)
-
-
-def _print_trace_event(event: Mapping[str, object]) -> None:
-    at = str(event.get("at") or "")
-    stamp = at[11:19] if len(at) >= 19 else at
-    kind = event.get("type")
-    actor = event.get("actor") or ""
-    raw_detail = event.get("detail")
-    detail = raw_detail if isinstance(raw_detail, Mapping) else {}
-    extra = ""
-    if kind == "accepted":
-        extra = f"{detail.get('sender')} -> {detail.get('recipient')}"
-    elif kind == "leased":
-        extra = f"attempt={detail.get('attempt')}"
-    elif kind == "replied":
-        extra = f"outcome={detail.get('outcome')}"
-    elif kind == "ticket_closed":
-        extra = f"state={detail.get('state')}"
-    elif kind == "completed" and detail.get("declined"):
-        extra = "declined"
-    parent = event.get("parent_id")
-    if parent:
-        extra = f"{extra} parent={parent}".strip()
-    typer.echo(f"  {stamp}  {kind:14}  {actor}  {extra}".rstrip())
+    for event in result.events:
+        for line in printer.lines_for_event(event.to_public_dict()):
+            typer.echo(line, color=printer.color)
 
 
 @app.command("watch")
 def watch(
+    agent: Annotated[
+        Optional[str],
+        typer.Option(
+            "--agent", help="Show events where this Agent is sender or recipient."
+        ),
+    ] = None,
+    verbose: Annotated[
+        bool, typer.Option("--verbose", help="Print every Trace event type.")
+    ] = False,
     url: Annotated[Optional[str], typer.Option("--url")] = None,
     file: Annotated[
         Optional[Path],
         typer.Option("--file", help="Team file. Overrides saved state and discovery."),
     ] = None,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print JSON Lines with complete ids.")
+    ] = False,
 ) -> None:
     """Print new Trace events until interrupted.
 
-    Streams operator Trace events from the running Runtime until Ctrl-C.
+    Ctrl+C stops observation only. `--agent` filters either endpoint
+    locally. `--json` writes one event per line and does not coalesce.
 
     Examples:
         ```bash
         agentconnect watch
+        agentconnect watch --agent writer
+        agentconnect watch --json
         ```
     """
-    client = RuntimeClient(_resolve_url(url, file=file))
+    enable_windows_vt()
     try:
-        for item in client.watch():
-            data = item.get("data")
-            if isinstance(data, dict) and data.get("type"):
-                _print_trace_event(data)
-            else:
-                typer.echo(json.dumps(item))
+        with _client(url, file=file) as client:
+            snapshot = client.status()
+            printer = ActivityPrinter(
+                team=snapshot.team_name,
+                origin=client.origin,
+                verbose=verbose,
+                json_lines=as_json,
+                agent=agent,
+                color=use_color(stream=sys.stdout),
+            )
+            if not as_json:
+                typer.echo(
+                    printer.format_header([m.model_dump() for m in snapshot.members]),
+                    color=printer.color,
+                )
+            _watch_events(client, printer)
     except KeyboardInterrupt:
         raise typer.Exit(code=0)
     except TeamError as exc:
-        _handle_team_error(exc)
-    finally:
-        client.close()
+        fail_error(exc, as_json=as_json)
+
+
+def _watch_events(client: RuntimeClient, printer: ActivityPrinter) -> None:
+    # Keep Ctrl+C responsive even during an idle socket read on Windows.
+    inbox: queue.Queue[dict[str, Any] | Exception | None] = queue.Queue(maxsize=256)
+
+    def reader() -> None:
+        try:
+            for item in client.watch(
+                on_ready=lambda: progress(
+                    "Watching new activity. Ctrl+C stops watching and leaves the Team running."
+                )
+            ):
+                data = item.get("data")
+                if isinstance(data, dict):
+                    inbox.put(data)
+        except Exception as exc:
+            inbox.put(exc)
+        else:
+            inbox.put(None)
+
+    threading.Thread(target=reader, name="agentconnect-watch", daemon=True).start()
+    while True:
+        try:
+            event = inbox.get(timeout=0.5)
+        except queue.Empty:
+            lines = printer.flush_burst()
+        else:
+            if isinstance(event, TeamError):
+                raise event
+            if isinstance(event, Exception) or event is None:
+                raise TeamError(
+                    "unavailable",
+                    "Activity stream closed. Check agentconnect status and restart watch.",
+                )
+            lines = printer.lines_for_event(event)
+        for line in lines:
+            typer.echo(line, color=printer.color)
 
 
 @app.command("doctor")

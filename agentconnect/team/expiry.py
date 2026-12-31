@@ -28,6 +28,7 @@ REPLAYS = "expiry:replays"
 TRACES = "expiry:traces"
 JOIN_CHALLENGES = "expiry:join_challenges"
 JOIN_TOKENS = "expiry:join_tokens"
+MAILBOX_THREADS = "expiry:mailbox_threads"
 
 
 async def schedule(store: Store, index: str, member: str, when: When) -> None:

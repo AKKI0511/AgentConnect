@@ -22,11 +22,17 @@ from agentconnect.core.base import JsonObject, JsonValue
 from agentconnect.core.error import ErrorObject
 from agentconnect.core.profile import AgentProfile
 
+from agentconnect.agent._thread_state import (
+    StagedThreadState,
+    ThreadStateCache,
+    ThreadStateKey,
+    validate_thread_state,
+)
 from agentconnect.agent.context import Context
 from agentconnect.agent.errors import SessionError
 from agentconnect.core.directory import DirectoryEntry, FindResult
 from agentconnect.core.identity import issue_identity_proof
-from agentconnect.core.message import Delivery
+from agentconnect.core.message import Delivery, RequestMessage
 from agentconnect.core.operations import (
     AcceptedSendResult,
     CompleteResult,
@@ -54,6 +60,7 @@ from agentconnect.transport.runtime import (
 
 if TYPE_CHECKING:
     from agentconnect.agent.base import BaseAgent
+    from agentconnect.agent.mcp import TeamMcp
 
 _Result = TypeVar("_Result")
 
@@ -104,6 +111,91 @@ class _TrackedLease:
     delivery: Delivery
     lease_expires_at: str
     task: Optional[asyncio.Task[None]] = None
+
+
+class _LifespanRunner:
+    """Enters and exits one ``BaseAgent.lifespan()`` in a single asyncio task."""
+
+    def __init__(self, agent: "BaseAgent", session: "Session") -> None:
+        self._agent = agent
+        self._session = session
+        self._ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._stop = asyncio.Event()
+        self._task: Optional[asyncio.Task[None]] = None
+        self._entered = False
+        self._captured_mcp: list["TeamMcp"] = []
+
+    def record_mcp(self, binding: "TeamMcp") -> None:
+        if (
+            self._task is not None
+            and asyncio.current_task() is self._task
+            and binding not in self._captured_mcp
+        ):
+            self._captured_mcp.append(binding)
+
+    def has_stale_mcp(self) -> bool:
+        return any(not binding.current for binding in self._captured_mcp)
+
+    async def start(self) -> None:
+        self._task = asyncio.create_task(
+            self._run(), name=f"lifespan:{self._session.instance_id}"
+        )
+        try:
+            await asyncio.shield(self._ready)
+        except asyncio.CancelledError:
+            await self.stop()
+            raise
+        except BaseException:
+            await self._await_task()
+            raise
+
+    async def stop(self) -> None:
+        task = self._task
+        if task is None:
+            return
+        if self._entered:
+            self._stop.set()
+        elif not task.done():
+            task.cancel()
+        await self._await_task()
+
+    async def _await_task(self) -> None:
+        task = self._task
+        if task is None:
+            return
+        try:
+            await asyncio.gather(task, return_exceptions=True)
+        finally:
+            self._task = None
+
+    async def _run(self) -> None:
+        entered = False
+        cm = None
+        try:
+            cm = self._agent.lifespan()
+            await cm.__aenter__()
+            entered = True
+            self._entered = True
+            if not self._ready.done():
+                self._ready.set_result(None)
+            await self._stop.wait()
+        except asyncio.CancelledError:
+            self._ready.cancel()
+            raise
+        except BaseException as exc:
+            if not entered:
+                if not self._ready.done():
+                    self._ready.set_exception(exc)
+                return
+        finally:
+            if entered and cm is not None:
+                try:
+                    await cm.__aexit__(None, None, None)
+                except BaseException:
+                    logger.exception(
+                        "lifespan teardown failed address=%s",
+                        self._session.address,
+                    )
 
 
 def _local_name(address: str) -> str:
@@ -193,6 +285,7 @@ class Session:
         profile: AgentProfile,
         max_in_flight: int,
         delivery_history: DeliveryHistoryForm = "bodies",
+        stateful_threads: bool = False,
     ) -> None:
         """Bind this copy to a Team object or a Runtime URL.
 
@@ -208,6 +301,8 @@ class Session:
                 once, including deferred replies.
             delivery_history: `"bodies"` (default) puts earlier Messages
                 on each Delivery. `"ids"` puts only their ids.
+            stateful_threads: Opt into ordered per-Thread scheduling and
+                local `ctx.thread_state`.
         """
         self._agent = agent
         self._target = target
@@ -216,6 +311,7 @@ class Session:
         self._profile = profile
         self.max_in_flight = max_in_flight
         self.delivery_history = delivery_history
+        self.stateful_threads = bool(stateful_threads)
         self._transport: RuntimeTransport = bind_transport(target)
         self.session_token: Optional[str] = None
         self.address: Optional[str] = None
@@ -225,13 +321,55 @@ class Session:
         self.session_expires_at: Optional[str] = None
         self._connected = False
         self._stopped = False
+        self._generation = 0
         self._wake = asyncio.Event()
         self._supervisor: Optional[asyncio.Task[None]] = None
         self._inflight: set[asyncio.Task[None]] = set()
         self._active: dict[str, _TrackedLease] = {}
         self._capacity = asyncio.Event()
         self._renew_wake = asyncio.Event()
+        self._dispatch_ready = asyncio.Event()
         self._reconnect_lock = asyncio.Lock()
+        self._lifespan: Optional[_LifespanRunner] = None
+        self._lifespan_needs_recycle = False
+        self._thread_state_cache = ThreadStateCache()
+
+    def _has_custom_lifespan(self) -> bool:
+        from agentconnect.agent.base import BaseAgent
+
+        return type(self._agent).lifespan is not BaseAgent.lifespan
+
+    def _record_lifespan_mcp(self, binding: "TeamMcp") -> None:
+        runner = self._lifespan
+        if runner is not None:
+            runner.record_mcp(binding)
+
+    def _has_stale_lifespan_mcp(self) -> bool:
+        runner = self._lifespan
+        return runner is not None and runner.has_stale_mcp()
+
+    async def _start_lifespan(self) -> None:
+        if not self._has_custom_lifespan():
+            self._lifespan = None
+            if not self._stopped:
+                self._dispatch_ready.set()
+            return
+        runner = _LifespanRunner(self._agent, self)
+        self._lifespan = runner
+        try:
+            await runner.start()
+        except BaseException:
+            if self._lifespan is runner:
+                self._lifespan = None
+            raise
+        if not self._stopped and self._lifespan is runner:
+            self._dispatch_ready.set()
+
+    async def _stop_lifespan(self) -> None:
+        runner = self._lifespan
+        self._lifespan = None
+        if runner is not None:
+            await runner.stop()
 
     @property
     def connected(self) -> bool:
@@ -256,9 +394,22 @@ class Session:
                 (`unauthorized`, `name_conflict`, and other public
                 codes).
         """
-        await self._connect_with_retry()
+        heartbeat: Optional[asyncio.Task[None]] = None
+        try:
+            await self._connect_with_retry()
+            if self._has_custom_lifespan():
+                heartbeat = asyncio.create_task(
+                    self._heartbeat_loop(), name="heartbeat"
+                )
+            await self._start_lifespan()
+        except BaseException:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+            await self.close()
+            raise
         self._supervisor = asyncio.create_task(
-            self._supervise(), name=f"session:{self.instance_id}"
+            self._supervise(heartbeat), name=f"session:{self.instance_id}"
         )
         return self
 
@@ -278,14 +429,15 @@ class Session:
         self._connected = False
         self._wake.set()
         self._renew_wake.set()
+        self._dispatch_ready.set()
         current = asyncio.current_task()
+        if self._supervisor is not None and self._supervisor is not current:
+            self._supervisor.cancel()
         for task in list(self._inflight):
             if task is not current:
                 task.cancel()
         self._active.clear()
         self._capacity.set()
-        if self._supervisor is not None and self._supervisor is not current:
-            self._supervisor.cancel()
         pending = [task for task in self._inflight if task is not current]
         if self._supervisor is not None and self._supervisor is not current:
             pending.append(self._supervisor)
@@ -293,6 +445,8 @@ class Session:
             await asyncio.gather(*pending, return_exceptions=True)
         self._inflight.clear()
         self._supervisor = None
+        await self._stop_lifespan()
+        self._thread_state_cache.clear()
         token = self.session_token
         self.session_token = None
         if disconnect and token:
@@ -815,8 +969,13 @@ class Session:
             )
         except ValueError as exc:
             raise TransportError("invalid_request", str(exc)) from exc
+        updates: dict[str, object] = {}
         if self.delivery_history != "bodies":
-            body = body.model_copy(update={"delivery_history": self.delivery_history})
+            updates["delivery_history"] = self.delivery_history
+        if self.stateful_threads:
+            updates["stateful_threads"] = True
+        if updates:
+            body = body.model_copy(update=updates)
         return body
 
     async def _connect_with_retry(self) -> None:
@@ -834,6 +993,16 @@ class Session:
                         except TransportError:
                             pass
                     return
+                if self.stateful_threads and result.stateful_threads is not True:
+                    if result.session_token:
+                        try:
+                            await self._transport.disconnect(result.session_token)
+                        except TransportError:
+                            pass
+                    raise SessionError(
+                        "unsupported_version",
+                        "Runtime did not confirm stateful_threads support",
+                    )
                 self._apply_join(result)
                 return
             except TransportError as exc:
@@ -878,9 +1047,12 @@ class Session:
         self.limits = parsed.limits
         self.persistence = parsed.persistence
         self.session_expires_at = parsed.session_expires_at
+        self._generation += 1
+        self._thread_state_cache.clear()
         self._connected = True
         self._active.clear()
         self._capacity.set()
+        self._dispatch_ready.clear()
         self._wake.set()
         if isinstance(self._transport, HttpRuntimeTransport):
             self._transport.configure_wait_hold(parsed.limits.wait_hold_seconds)
@@ -891,8 +1063,9 @@ class Session:
             self.instance_id,
         )
 
-    async def _supervise(self) -> None:
-        heartbeat = asyncio.create_task(self._heartbeat_loop(), name="heartbeat")
+    async def _supervise(self, heartbeat: Optional[asyncio.Task[None]] = None) -> None:
+        if heartbeat is None:
+            heartbeat = asyncio.create_task(self._heartbeat_loop(), name="heartbeat")
         events = asyncio.create_task(self._events_loop(), name="events")
         pull = asyncio.create_task(self._pull_loop(), name="pull")
         renew = asyncio.create_task(self._renew_loop(), name="renew")
@@ -920,7 +1093,7 @@ class Session:
                 if self._stopped:
                     return
                 if _should_reconnect(exc):
-                    await self._reconnect()
+                    await self._reconnect(from_heartbeat=True)
                     continue
                 logger.warning(
                     "heartbeat failed address=%s code=%s", self.address, exc.code
@@ -929,7 +1102,7 @@ class Session:
                 if self._stopped:
                     return
                 logger.debug("heartbeat error address=%s", self.address, exc_info=True)
-                await self._reconnect()
+                await self._reconnect(from_heartbeat=True)
 
     def _heartbeat_interval(self) -> float:
         expires = self.session_expires_at
@@ -1012,6 +1185,9 @@ class Session:
                         return
                     if event.type == "work_available":
                         self._wake.set()
+                # A disconnected transport can end its stream without ever
+                # suspending. Give the heartbeat and pull loops time to recover.
+                await asyncio.sleep(0.05)
             except asyncio.CancelledError:
                 raise
             except TransportError as exc:
@@ -1034,6 +1210,16 @@ class Session:
             if not self.session_token:
                 await asyncio.sleep(0.05)
                 continue
+            if self._lifespan_needs_recycle or self._has_stale_lifespan_mcp():
+                if not await self._recycle_lifespan():
+                    await asyncio.sleep(0.2)
+                    continue
+            if not self._dispatch_ready.is_set():
+                try:
+                    await asyncio.wait_for(self._dispatch_ready.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+                continue
             room = self._room()
             if room <= 0:
                 self._capacity.clear()
@@ -1044,6 +1230,7 @@ class Session:
                 except asyncio.TimeoutError:
                     pass
                 continue
+            generation = self._generation
             try:
                 leased = await self._transport.lease(self.session_token, room)
             except TransportError as exc:
@@ -1065,11 +1252,19 @@ class Session:
                     pass
                 self._wake.clear()
                 continue
+            if (
+                self._stopped
+                or generation != self._generation
+                or self._lifespan_needs_recycle
+                or self._has_stale_lifespan_mcp()
+            ):
+                continue
             for delivery in deliveries:
                 parsed = delivery
                 self._track(parsed)
                 task = asyncio.create_task(
-                    self._handle(parsed), name=f"delivery:{parsed.lease_id}"
+                    self._handle(parsed, generation),
+                    name=f"delivery:{parsed.lease_id}",
                 )
                 tracked = self._active.get(parsed.lease_id)
                 if tracked is not None:
@@ -1077,9 +1272,50 @@ class Session:
                 self._inflight.add(task)
                 task.add_done_callback(self._on_handler_done)
 
-    async def _reconnect(self) -> None:
+    async def _recycle_lifespan(self) -> bool:
+        """Drain active handlers and recreate ``lifespan()`` with fresh credentials."""
+        if self._stopped:
+            return False
+        self._dispatch_ready.clear()
+        pending = [
+            task
+            for task in list(self._inflight)
+            if not task.done() and task is not asyncio.current_task()
+        ]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        async with self._reconnect_lock:
+            if self._stopped or not self._connected or not self.session_token:
+                return False
+            if not (self._lifespan_needs_recycle or self._has_stale_lifespan_mcp()):
+                if self._lifespan is not None or not self._has_custom_lifespan():
+                    self._dispatch_ready.set()
+                return True
+            await self._stop_lifespan()
+            self._thread_state_cache.clear()
+            self._generation += 1
+            try:
+                await self._start_lifespan()
+            except Exception as exc:
+                self._lifespan_needs_recycle = True
+                logger.warning(
+                    "lifespan recycle failed address=%s error=%s",
+                    self.address,
+                    exc,
+                )
+                return False
+            self._lifespan_needs_recycle = False
+            self._wake.set()
+            return True
+
+    async def _reconnect(self, *, from_heartbeat: bool = False) -> None:
         if self._stopped:
             return
+        # A heartbeat from the old Session can fail during another task's
+        # reconnect. It must remain free to renew the replacement during setup.
+        if from_heartbeat and self._reconnect_lock.locked():
+            return
+        in_handler = asyncio.current_task() in self._inflight
         async with self._reconnect_lock:
             if self._stopped:
                 return
@@ -1094,6 +1330,9 @@ class Session:
                 "reconnecting address=%s instance=%s", self.address, self.instance_id
             )
             await self._abandon_sdk_handlers()
+            self._thread_state_cache.clear()
+            if not in_handler:
+                await self._stop_lifespan()
             if isinstance(self._target, str):
                 try:
                     await self._transport.close()
@@ -1105,6 +1344,28 @@ class Session:
             except SessionError:
                 logger.warning("reconnect failed address=%s", self.address)
                 await asyncio.sleep(0.2)
+                return
+            if not self._stopped and self._connected:
+                # Let pull restart resources when the caller must stay free to
+                # renew the new Session or finish the previous handler.
+                if (in_handler or from_heartbeat) and self._has_custom_lifespan():
+                    self._lifespan_needs_recycle = True
+                    return
+                try:
+                    await self._start_lifespan()
+                    self._lifespan_needs_recycle = False
+                except asyncio.CancelledError:
+                    # Foreground recovery may time out after a successful join.
+                    self._lifespan_needs_recycle = True
+                    raise
+                except Exception as exc:
+                    self._lifespan_needs_recycle = True
+                    logger.warning(
+                        "lifespan restart after reconnect failed address=%s error=%s",
+                        self.address,
+                        exc,
+                    )
+                    await asyncio.sleep(0.2)
 
     async def _abandon_sdk_handlers(self) -> None:
         """Cancel other SDK-managed handlers and stop abandoned renewal.
@@ -1138,38 +1399,184 @@ class Session:
         if self._room() > 0:
             self._capacity.set()
 
-    async def _handle(self, delivery: Delivery) -> None:
+    def _thread_state_key(self, delivery: Delivery) -> Optional[ThreadStateKey]:
+        if not self.stateful_threads:
+            return None
+        thread_id = delivery.message.thread_id
+        if thread_id is None or not self.team_name or not self.address:
+            return None
+        return (
+            self.team_name,
+            self.address,
+            self.agent_did,
+            str(delivery.message.sender_did),
+            str(thread_id),
+        )
+
+    def _remaining_deadline_seconds(self, delivery: Delivery) -> Optional[float]:
+        message = delivery.message
+        if not isinstance(message, RequestMessage):
+            return None
+        deadline_dt = _parse_deadline(message.deadline)
+        if deadline_dt is None:
+            return None
+        return (deadline_dt - datetime.now(timezone.utc)).total_seconds()
+
+    def _delivery_still_eligible(self, delivery: Delivery, generation: int) -> bool:
+        if (
+            self._stopped
+            or not self._connected
+            or generation != self._generation
+            or delivery.lease_id not in self._active
+        ):
+            return False
+        now = datetime.now(timezone.utc)
+        lease_exp = _parse_deadline(delivery.lease_expires_at)
+        if lease_exp is not None and lease_exp <= now:
+            return False
+        remaining = self._remaining_deadline_seconds(delivery)
+        if remaining is not None and remaining <= 0:
+            return False
+        return True
+
+    async def _handle(
+        self, delivery: Delivery, generation: Optional[int] = None
+    ) -> None:
         parsed = delivery
         message = parsed.message
+        gen = self._generation if generation is None else generation
+        if not self._delivery_still_eligible(parsed, gen):
+            self._release_local_lease(parsed.lease_id)
+            return
+
+        state_key = self._thread_state_key(parsed)
+        staged: Optional[StagedThreadState] = None
+        if self.stateful_threads:
+            if state_key is not None:
+                initial = self._thread_state_cache.begin(
+                    state_key,
+                    previous_message_id=parsed.previous_message_id,
+                    attempt=parsed.attempt,
+                )
+            else:
+                initial = {}
+            staged = StagedThreadState(initial)
+
         token = _handling.set((self, parsed))
         try:
-            ctx = await self._build_context(parsed)
+            ctx = await self._build_context(parsed, thread_state=staged)
+            remaining = self._remaining_deadline_seconds(parsed)
+            if remaining is not None and remaining <= 0:
+                if staged is not None:
+                    staged.close()
+                if state_key is not None:
+                    self._thread_state_cache.discard(state_key)
+                self._release_local_lease(parsed.lease_id)
+                return
+
+            deadline_handle: Optional[asyncio.TimerHandle] = None
+            if remaining is not None:
+                deadline_handle = asyncio.get_running_loop().call_later(
+                    remaining, self._cancel_tracked, parsed.lease_id
+                )
             try:
                 result = await self._agent.handle(message, ctx)
             except Exception as exc:
+                if staged is not None:
+                    staged.close()
+                if state_key is not None:
+                    self._thread_state_cache.discard(state_key)
                 logger.exception(
                     "handler failed address=%s message_id=%s",
                     self.address,
                     message.id,
                 )
-                await self._fail_or_complete(parsed, exc)
+                if gen == self._generation and not self._stopped:
+                    await self._fail_or_complete(parsed, exc)
+                else:
+                    self._release_local_lease(parsed.lease_id)
                 return
+            finally:
+                if deadline_handle is not None:
+                    deadline_handle.cancel()
+
             if ctx._deferred is not None:
+                if staged is not None:
+                    staged.close()
+                if state_key is not None:
+                    self._thread_state_cache.discard(state_key)
                 return
-            await self._finish_handler(parsed, result)
+
+            staged_data: Optional[dict[str, str]] = None
+            staged_bytes = 0
+            if staged is not None:
+                staged_data = staged.close()
+                try:
+                    staged_bytes = validate_thread_state(staged_data)
+                except (TypeError, ValueError) as exc:
+                    if state_key is not None:
+                        self._thread_state_cache.discard(state_key)
+                    logger.warning(
+                        "invalid thread_state address=%s message_id=%s error=%s",
+                        self.address,
+                        message.id,
+                        exc,
+                    )
+                    if gen == self._generation and not self._stopped:
+                        await self._fail_or_complete(parsed, exc)
+                    else:
+                        self._release_local_lease(parsed.lease_id)
+                    return
+
+            if self._stopped or gen != self._generation:
+                if state_key is not None:
+                    self._thread_state_cache.discard(state_key)
+                self._release_local_lease(parsed.lease_id)
+                return
+
+            await self._finish_handler(
+                parsed,
+                result,
+                generation=gen,
+                state_key=state_key,
+                staged_data=staged_data,
+                staged_bytes=staged_bytes,
+            )
         except asyncio.CancelledError:
+            if staged is not None:
+                staged.close()
+            if state_key is not None:
+                self._thread_state_cache.discard(state_key)
             self._release_local_lease(parsed.lease_id)
             raise
         finally:
+            if staged is not None:
+                staged.close()
             _handling.reset(token)
 
-    async def _build_context(self, delivery: Delivery) -> Context:
-        return Context(self, delivery)
+    async def _build_context(
+        self,
+        delivery: Delivery,
+        *,
+        thread_state: Optional[StagedThreadState] = None,
+    ) -> Context:
+        return Context(self, delivery, thread_state=thread_state)
 
-    async def _finish_handler(self, delivery: Delivery, result: object) -> None:
+    async def _finish_handler(
+        self,
+        delivery: Delivery,
+        result: object,
+        *,
+        generation: Optional[int] = None,
+        state_key: Optional[ThreadStateKey] = None,
+        staged_data: Optional[dict[str, str]] = None,
+        staged_bytes: int = 0,
+    ) -> None:
         from agentconnect.core.message import is_reply_expected
 
+        gen = self._generation if generation is None else generation
         reply_expected = is_reply_expected(delivery.message)
+        committed = False
         try:
             if reply_expected:
                 content = _handler_content(result)
@@ -1179,9 +1586,13 @@ class Session:
                     await self.reply_delivery(
                         delivery, outcome="completed", content=content
                     )
+                    committed = True
             else:
                 await self.complete_delivery(delivery)
+                committed = True
         except SessionError as exc:
+            if state_key is not None:
+                self._thread_state_cache.discard(state_key)
             if exc.code == "payload_too_large" and reply_expected:
                 try:
                     await self.reply_delivery(
@@ -1201,6 +1612,23 @@ class Session:
             logger.warning(
                 "finish delivery failed address=%s code=%s", self.address, exc.code
             )
+            return
+
+        if state_key is not None:
+            if (
+                committed
+                and staged_data is not None
+                and gen == self._generation
+                and not self._stopped
+            ):
+                self._thread_state_cache.commit(
+                    state_key,
+                    message_id=delivery.message.id,
+                    data=staged_data,
+                    size_bytes=staged_bytes,
+                )
+            else:
+                self._thread_state_cache.discard(state_key)
 
     async def _fail_or_complete(self, delivery: Delivery, exc: BaseException) -> None:
         from agentconnect.core.message import is_reply_expected

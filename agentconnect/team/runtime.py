@@ -545,7 +545,13 @@ class Team:
         name = session["membership_name"]
         self._work_waiters.setdefault(name, []).append(event)
         store = self._ensure_started()
-        if await mailbox_mod.has_ready(store, session["address"], utc_now()):
+        if await mailbox_mod.has_ready(
+            store,
+            session["address"],
+            utc_now(),
+            membership_id=_membership_id(session),
+            stateful_threads=bool(session.get("stateful_threads", False)),
+        ):
             event.set()
         try:
             await asyncio.wait_for(event.wait(), timeout)
@@ -1076,7 +1082,7 @@ class Team:
     def _join_result(
         self, session: dict[str, Any], member: dict[str, Any]
     ) -> JoinResult:
-        return JoinResult(
+        result = JoinResult(
             session_token=session["token"],
             session_expires_at=session["expires_at"],
             address=member["address"],
@@ -1087,6 +1093,9 @@ class Team:
             limits=self.limits,
             spec_version=SPEC_VERSION,
         )
+        if member.get("stateful_threads"):
+            return result.model_copy(update={"stateful_threads": True})
+        return result
 
     async def join(
         self,
@@ -1100,6 +1109,7 @@ class Team:
         join_token: str | None = None,
         identity_proof: str | None = None,
         delivery_history: DeliveryHistoryForm | None = None,
+        stateful_threads: bool | None = None,
         request: JoinRequest | Mapping[str, object] | None = None,
     ) -> JoinResult:
         """Create or reconnect a Membership and open a Session.
@@ -1123,6 +1133,8 @@ class Team:
             max_in_flight: Simultaneous Deliveries per Session, from 1 to 100.
             join_token: Credential from `issue_join_token`.
             identity_proof: EdDSA JWT over a join challenge.
+            stateful_threads: Set to `True` to deliver one message at a time
+                per Thread across workers. Keep this setting on every rejoin.
             request: `JoinRequest` or raw mapping supplying the join arguments.
 
         Raises:
@@ -1153,6 +1165,7 @@ class Team:
             join_token = parsed.join_token
             identity_proof = parsed.identity_proof
             delivery_history = parsed.delivery_history
+            stateful_threads = parsed.stateful_threads
         canonical_name = parse_agent_name(name or "")
         if canonical_name is None:
             _fail("invalid_request", "Agent name is invalid")
@@ -1179,6 +1192,7 @@ class Team:
                         join_token=join_token,
                         identity_proof=identity_proof,
                         delivery_history=delivery_history,
+                        stateful_threads=stateful_threads,
                     )
 
         if token_value:
@@ -1198,6 +1212,7 @@ class Team:
         join_token: str | None,
         identity_proof: str | None,
         delivery_history: DeliveryHistoryForm | None,
+        stateful_threads: bool | None,
     ) -> JoinResult:
         self._ensure_started()
         if spec_version != SPEC_VERSION:
@@ -1236,6 +1251,9 @@ class Team:
         history_form = delivery_history or "bodies"
         if history_form not in {"bodies", "ids"}:
             _fail("invalid_request", "delivery_history must be bodies or ids")
+        if stateful_threads is not None and type(stateful_threads) is not bool:
+            _fail("invalid_request", "stateful_threads must be a boolean")
+        requested_stateful = bool(stateful_threads)
 
         store = self._ensure_started()
         now, now_ts = self._now_pair()
@@ -1263,6 +1281,7 @@ class Team:
                 "address": f"{canonical_name}@{self.name}",
                 "agent_did": did,
                 "profile": canonical_profile,
+                "stateful_threads": requested_stateful,
             }
         elif (
             by_name is not None
@@ -1271,8 +1290,15 @@ class Team:
             and by_name["agent_did"] == did
         ):
             _membership_id(by_name)
+            existing_stateful = bool(by_name.get("stateful_threads", False))
+            if existing_stateful != requested_stateful:
+                _fail(
+                    "invalid_request",
+                    "Membership stateful_threads mode cannot change while live",
+                )
             member = dict(by_name)
             member["profile"] = canonical_profile
+            member["stateful_threads"] = existing_stateful
             record = await store.get_record(f"member:{canonical_name}")
             if record is None:
                 _fail(
@@ -1318,6 +1344,7 @@ class Team:
             "instance_id": instance_id,
             "max_in_flight": in_flight,
             "delivery_history": history_form,
+            "stateful_threads": bool(member.get("stateful_threads", False)),
             "expires_at": format_timestamp(expires),
             "lease_ids": [],
         }
@@ -1531,8 +1558,12 @@ class Team:
             if isinstance(agent_did, str):
                 await store.delete(f"did:{agent_did}")
             address = str(member.get("address") or f"{canonical}@{self.name}")
-            await mailbox_mod.drop_mailbox(store, address)
             membership_id = member.get("membership_id")
+            await mailbox_mod.drop_mailbox(
+                store,
+                address,
+                membership_id=membership_id if isinstance(membership_id, str) else None,
+            )
             if isinstance(membership_id, str) and membership_id:
                 await store.delete(f"held_waits:{membership_id}")
             if self._directory is not None:
@@ -2063,6 +2094,9 @@ class Team:
             thread_limit=self.thread_message_limit,
             wait_ttl=self._held_wait_ttl(),
             now_ts=now_ts,
+            recipient_stateful_threads=bool(
+                recipient_member.get("stateful_threads", False)
+            ),
             events=events,
             parent_thread_id=(
                 parent_thread_id if isinstance(parent_thread_id, str) else None
@@ -2213,85 +2247,197 @@ class Team:
             room = max(0, int(session["max_in_flight"]) - len(active))
             take = min(n, room)
             deliveries: list[dict[str, Any]] = []
-            ready = await mailbox_mod.ready_ids(
-                store, address, now, limit=max(take * 3, take)
-            )
             history_form = session.get("delivery_history") or "bodies"
-            for message_id in ready:
-                if take <= 0:
-                    break
-                message = await store.get(f"msg:{message_id}")
-                if message is None:
-                    await mailbox_mod.drop_item(store, address, message_id)
-                    continue
-                recipient_mid = _membership_id(message, field="recipient_membership_id")
-                if recipient_mid != _membership_id(session):
-                    await mailbox_mod.drop_item(store, address, message_id)
-                    continue
-                if message.get("kind") == "request":
-                    ticket = await self._expire_ticket_if_due(message["id"])
-                    if ticket is None or ticket["state"] != "open":
-                        await mailbox_mod.drop_item(store, address, message_id)
-                        continue
-                    lease_until = min(
-                        now + timedelta(seconds=self.lease_ttl_seconds),
-                        parse_timestamp(ticket["deadline"]),
-                    )
-                else:
-                    lease_until = now + timedelta(seconds=self.lease_ttl_seconds)
-                if lease_until <= now:
-                    continue
-                lease_id = mailbox_mod.new_lease_id()
-                expires_at = format_timestamp(lease_until)
-                item = await mailbox_mod.claim(
+            if take > 0 and bool(session.get("stateful_threads", False)):
+                mid = _membership_id(session)
+                retain_until = retention_mod.replay_until(
+                    now_ts, horizon_seconds=self.replay_horizon_seconds
+                )
+
+                async def _inspect_stateful_message(
+                    msg_id: str,
+                ) -> tuple[Optional[dict[str, Any]], Optional[datetime]]:
+                    msg = await store.get(f"msg:{msg_id}")
+                    if not isinstance(msg, dict):
+                        return None, None
+                    if _membership_id(msg, field="recipient_membership_id") != mid:
+                        return None, None
+                    if msg.get("kind") == "request":
+                        tkt = await self._expire_ticket_if_due(str(msg["id"]))
+                        if tkt is None or tkt["state"] != "open":
+                            return None, None
+                        until = min(
+                            now + timedelta(seconds=self.lease_ttl_seconds),
+                            parse_timestamp(tkt["deadline"]),
+                        )
+                    else:
+                        until = now + timedelta(seconds=self.lease_ttl_seconds)
+                    return msg, until
+
+                window = min(max(take * 4, 8), 100)
+                entries = await mailbox_mod.stateful_ready_entries(
                     store,
-                    address,
-                    message_id,
-                    lease_id,
-                    expires_at,
+                    mid,
                     now,
-                    now_ts,
+                    limit=window,
                 )
-                if item is None:
-                    continue
-                attempt = int(item.get("attempt") or 1)
-                await mailbox_mod.put_lease(
-                    store,
-                    lease_id=lease_id,
-                    message_id=message["id"],
-                    address=address,
-                    session_token=session["token"],
-                    membership_name=session["membership_name"],
-                    attempt=attempt,
-                    expires_at=expires_at,
-                )
-                session.setdefault("lease_ids", []).append(lease_id)
-                payload = await self._delivery_payload(
-                    message, history_form=str(history_form)
-                )
-                deliveries.append(
-                    {
+                for entry in entries:
+                    if take <= 0:
+                        break
+                    if entry.startswith("t:"):
+                        claimed = await mailbox_mod.claim_stateful_thread(
+                            store,
+                            address=address,
+                            membership_id=mid,
+                            membership_name=session["membership_name"],
+                            thread_id=entry[2:],
+                            session_token=session["token"],
+                            instance_id=str(session["instance_id"]),
+                            now=now,
+                            now_ts=now_ts,
+                            retain_until=retain_until,
+                            inspect_message=_inspect_stateful_message,
+                        )
+                    elif entry.startswith("u:"):
+                        claimed = await mailbox_mod.claim_stateful_unthreaded(
+                            store,
+                            address=address,
+                            membership_id=mid,
+                            membership_name=session["membership_name"],
+                            message_id=entry[2:],
+                            session_token=session["token"],
+                            instance_id=str(session["instance_id"]),
+                            now=now,
+                            now_ts=now_ts,
+                            retain_until=retain_until,
+                            inspect_message=_inspect_stateful_message,
+                        )
+                    else:
+                        await store.index_remove(
+                            mailbox_mod.mailbox_ready_key(mid), entry
+                        )
+                        continue
+                    if claimed is None:
+                        continue
+                    message = claimed.message
+                    attempt = int(claimed.item.get("attempt") or 1)
+                    lease_id = str(claimed.lease["lease_id"])
+                    expires_at = str(claimed.lease["expires_at"])
+                    session.setdefault("lease_ids", []).append(lease_id)
+                    payload = await self._delivery_payload(
+                        message, history_form=str(history_form)
+                    )
+                    delivery_doc: dict[str, Any] = {
                         "lease_id": lease_id,
                         "lease_expires_at": expires_at,
                         "attempt": attempt,
                         "message": message,
                         **payload,
                     }
-                )
-                take -= 1
-                await self._record_trace(
-                    trace_mod.make_event(
-                        at=now_ts,
-                        type="leased",
-                        trace_id=str(message["trace_id"]),
-                        actor=address,
-                        actor_membership_id=_membership_id(session),
-                        message_id=message["id"],
-                        parent_id=trace_mod.parent_id_of(message),
-                        ticket_id=(message["id"] if message.get("deadline") else None),
-                        detail={"attempt": attempt},
+                    if claimed.previous_message_id is not None:
+                        delivery_doc["previous_message_id"] = (
+                            claimed.previous_message_id
+                        )
+                    deliveries.append(delivery_doc)
+                    take -= 1
+                    await self._record_trace(
+                        trace_mod.make_event(
+                            at=now_ts,
+                            type="leased",
+                            trace_id=str(message["trace_id"]),
+                            actor=address,
+                            actor_membership_id=mid,
+                            message_id=message["id"],
+                            parent_id=trace_mod.parent_id_of(message),
+                            ticket_id=(
+                                message["id"] if message.get("deadline") else None
+                            ),
+                            detail={"attempt": attempt},
+                        )
                     )
+            else:
+                ready = await mailbox_mod.ready_ids(
+                    store, address, now, limit=max(take * 3, take)
                 )
+                for message_id in ready:
+                    if take <= 0:
+                        break
+                    message = await store.get(f"msg:{message_id}")
+                    if message is None:
+                        await mailbox_mod.drop_item(store, address, message_id)
+                        continue
+                    recipient_mid = _membership_id(
+                        message, field="recipient_membership_id"
+                    )
+                    if recipient_mid != _membership_id(session):
+                        await mailbox_mod.drop_item(store, address, message_id)
+                        continue
+                    if message.get("kind") == "request":
+                        ticket = await self._expire_ticket_if_due(message["id"])
+                        if ticket is None or ticket["state"] != "open":
+                            await mailbox_mod.drop_item(store, address, message_id)
+                            continue
+                        lease_until = min(
+                            now + timedelta(seconds=self.lease_ttl_seconds),
+                            parse_timestamp(ticket["deadline"]),
+                        )
+                    else:
+                        lease_until = now + timedelta(seconds=self.lease_ttl_seconds)
+                    if lease_until <= now:
+                        continue
+                    lease_id = mailbox_mod.new_lease_id()
+                    expires_at = format_timestamp(lease_until)
+                    item = await mailbox_mod.claim(
+                        store,
+                        address,
+                        message_id,
+                        lease_id,
+                        expires_at,
+                        now,
+                        now_ts,
+                    )
+                    if item is None:
+                        continue
+                    attempt = int(item.get("attempt") or 1)
+                    await mailbox_mod.put_lease(
+                        store,
+                        lease_id=lease_id,
+                        message_id=message["id"],
+                        address=address,
+                        session_token=session["token"],
+                        membership_name=session["membership_name"],
+                        attempt=attempt,
+                        expires_at=expires_at,
+                    )
+                    session.setdefault("lease_ids", []).append(lease_id)
+                    payload = await self._delivery_payload(
+                        message, history_form=str(history_form)
+                    )
+                    deliveries.append(
+                        {
+                            "lease_id": lease_id,
+                            "lease_expires_at": expires_at,
+                            "attempt": attempt,
+                            "message": message,
+                            **payload,
+                        }
+                    )
+                    take -= 1
+                    await self._record_trace(
+                        trace_mod.make_event(
+                            at=now_ts,
+                            type="leased",
+                            trace_id=str(message["trace_id"]),
+                            actor=address,
+                            actor_membership_id=_membership_id(session),
+                            message_id=message["id"],
+                            parent_id=trace_mod.parent_id_of(message),
+                            ticket_id=(
+                                message["id"] if message.get("deadline") else None
+                            ),
+                            detail={"attempt": attempt},
+                        )
+                    )
             await self._save_session(session)
             try:
                 return parse_lease_result(
@@ -2446,7 +2592,7 @@ class Team:
             item_record = await store.get_record(
                 mailbox_mod.mailbox_item_key(lease["address"], lease["message_id"])
             )
-            if item_record is None:
+            if item_record is None or item_record.value.get("lease_id") != lease_id:
                 _fail("lease_expired", "Delivery lease is no longer active")
             result: dict[str, Any] = {}
             declined = None
@@ -2500,6 +2646,8 @@ class Team:
             except CompleteConflict as exc:
                 _fail(exc.code, exc.message)
             await self._drop_lease_from_session(session, lease_id)
+            if accepted.promoted:
+                self._signal_work(session["membership_name"])
             if result.get("ticket"):
                 self._notify(str(result["ticket"]["id"]))
             self._publish_trace_events(accepted.events)
@@ -2686,7 +2834,7 @@ class Team:
             item_record = await store.get_record(
                 mailbox_mod.mailbox_item_key(lease["address"], lease["message_id"])
             )
-            if item_record is None:
+            if item_record is None or item_record.value.get("lease_id") != lease_id:
                 _fail("lease_expired", "Delivery lease is no longer active")
             events = [
                 trace_mod.make_event(
@@ -2730,6 +2878,8 @@ class Team:
             except ReplyConflict as exc:
                 _fail(exc.code, exc.message)
             await self._drop_lease_from_session(session, lease_id)
+            if accepted.promoted:
+                self._signal_work(session["membership_name"])
             self._notify(next_ticket["id"])
             self._publish_trace_events(accepted.events)
             return ReplyResult.model_validate(
@@ -3078,7 +3228,17 @@ class Team:
                 record.version,
                 retention_seconds=self.replay_horizon_seconds,
             ):
-                await mailbox_mod.drop_item(store, str(expired["recipient"]), ticket_id)
+                promoted = await mailbox_mod.drop_item(
+                    store,
+                    str(expired["recipient"]),
+                    ticket_id,
+                    now_ts=now_ts,
+                    retain_until=retention_mod.replay_until(
+                        now_ts, horizon_seconds=self.replay_horizon_seconds
+                    ),
+                )
+                if promoted:
+                    self._signal_work(str(expired["recipient"]).split("@", 1)[0])
                 self._notify(expired["id"])
                 message = await store.get(f"msg:{ticket_id}")
                 actor_mid = expired.get("recipient_membership_id")
@@ -3205,6 +3365,10 @@ class Team:
             store, expiry_mod.TRACES, now, limit=batch
         ):
             await retention_mod.reclaim_trace(store, trace_id)
+        for thread_member in await expiry_mod.due(
+            store, expiry_mod.MAILBOX_THREADS, now, limit=batch
+        ):
+            await mailbox_mod.reclaim_idle_thread_state(store, thread_member)
 
 
 def _is_loopback(host: str) -> bool:

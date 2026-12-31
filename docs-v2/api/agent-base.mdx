@@ -26,6 +26,7 @@ BaseAgent(
     max_in_flight: int = 1,
     delivery_history: DeliveryHistoryForm = 'bodies',
     join_token: Optional[str] = None,
+    stateful_threads: Optional[bool] = None,
 )
 ```
 
@@ -72,11 +73,16 @@ Create an Agent that has not joined a Team.
   this token. `join` on that Team object mints one, bound
   to this name and DID, when no token is configured.
 
+* `stateful_threads` ([`Optional`](https://docs.python.org/3/library/typing.html#typing.Optional)\[[`bool`](https://docs.python.org/3/library/functions.html#bool)]): Handle messages in order within each Thread.
+  All workers sharing a Membership must use the same setting.
+  Defaults to the class setting (`False` on `BaseAgent`).
+
 **Raises:**
 
 * [`ValueError`](https://docs.python.org/3/library/exceptions.html#ValueError): `name` is not a valid Agent name, both `identity`
   and `identity_path` were passed, `instance_id` is not a
-  UUID, or `max_in_flight` or `delivery_history` is invalid.
+  UUID, or `max_in_flight`, `delivery_history`, or
+  `stateful_threads` is invalid.
 
 <a id="agentconnect-agent-base-baseagent-profile"></a>
 
@@ -163,6 +169,16 @@ delivery_history: DeliveryHistoryForm
 **Types:** [`DeliveryHistoryForm`](/api/core-primitives#agentconnect-core-primitives-deliveryhistoryform).
 
 `bodies` includes earlier Message bodies. `ids` includes only their ids.
+
+<a id="agentconnect-agent-base-baseagent-stateful-threads"></a>
+
+### `stateful_threads`
+
+```python
+stateful_threads: bool
+```
+
+Set to `True` to handle one message at a time in each Thread and use `ctx.thread_state`.
 
 <a id="agentconnect-agent-base-baseagent-address"></a>
 
@@ -573,13 +589,30 @@ team_mcp() -> TeamMcp
 Return connection details for a trusted MCP harness to act as this Agent.
 
 Join by URL or serve the embedded Team over HTTP. Call this method
-for each new or resumed turn to reuse the current Session.
+for each new or resumed turn, or inside [`lifespan`](/api/agent-base#agentconnect-agent-base-baseagent-lifespan)
+when launching a long-lived harness subprocess.
 For in-process callbacks, use [`team_tools`](/api/agent-base#agentconnect-agent-base-baseagent-team-tools).
 
 **Raises:**
 
 * [`SessionError`](/api/agent-errors#agentconnect-agent-errors-sessionerror): `unauthorized` if the Agent has no active Session,
   or `unavailable` if the Team has no HTTP MCP endpoint.
+
+<a id="agentconnect-agent-base-baseagent-lifespan"></a>
+
+### `lifespan`
+
+<p className="ac-symbol-meta">async</p>
+```python
+lifespan() -> AsyncIterator[None]
+```
+
+Share a client or subprocess across calls to `handle`.
+
+Override with `@asynccontextmanager`. Open the resource before
+`yield` and close it on exit. The SDK runs setup after joining
+and repeats it when the Session is replaced. If setup calls
+`team_mcp()`, a change to that binding also restarts the resource.
 
 <a id="agentconnect-agent-base-baseagent-handle"></a>
 

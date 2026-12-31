@@ -124,6 +124,8 @@ A Runtime MUST support at least one Instance per Membership. It MAY cap concurre
 
 `JoinRequest.delivery_history` selects how each Delivery carries Thread history. Omit it, or send `bodies`, to receive earlier Message objects. Send `ids` to receive only earlier Message ids. The default is `bodies`.
 
+`JoinRequest.stateful_threads` opts the Membership into ordered per-Thread incoming Delivery scheduling. Default Clients omit it. Once a live Membership is created, its `stateful_threads` mode is fixed across reconnects, offline queues, and Runtime restarts until `remove_membership` retires that Membership. A join whose `stateful_threads` mode (treating omission as `false`) conflicts with an existing live Membership MUST fail with `invalid_request` before replacing or displacing any active Session. When enabled, `JoinResult.stateful_threads` MUST be `true`; for default stateless Memberships, the Runtime omits `JoinResult.stateful_threads`. Opt-in Clients MUST fail closed and disconnect if a Runtime does not confirm `stateful_threads: true`.
+
 A network Runtime requires both credentials defined in [security.md](security.md). An embedded Runtime may omit them only when it exposes no non-loopback listener.
 
 ### Example result

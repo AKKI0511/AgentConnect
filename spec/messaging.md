@@ -146,6 +146,7 @@ A Delivery is one attempt to handle a Message. It contains:
 - the attempt number
 - a bounded recent window of the Message's Thread history, as Message bodies by default, or as Message ids when the Session joined with `delivery_history=ids`
 - a flag stating whether that window is the complete history
+- for `stateful_threads` Memberships, an optional `previous_message_id` naming the last finalized incoming head for this receiving Membership incarnation and Thread (omitted on first use, unthreaded Deliveries, stateless Memberships, or when continuity is unknown)
 
 The first attempt is `1`. Every recovery after lease release or expiry increments it. The Message id never changes across attempts.
 
@@ -186,6 +187,14 @@ Within the Runtime's reported persistence boundary, an accepted Message is offer
 - Clients MUST treat repeated attempts with the same Message id as the same work
 
 When several Instances share a Membership, they pull from one Mailbox and each Delivery is leased to exactly one Instance. Consecutive turns of one Thread MAY land on different Instances. Conversation state belongs to the retained Thread transcript, not to an Instance. A handler that needs earlier turns reads `history` on the Delivery and pages the rest with `get_history`. Working memory that lives only in one running copy is lost if another Instance handles the next turn.
+
+When a Membership joins with `stateful_threads: true`, the Runtime schedules ordered incoming work before leasing:
+
+- Serialization is scoped to one receiving Membership incarnation and one Thread. Different Threads for the same Membership, different recipients in the same Thread, and unthreaded Messages remain independently eligible for concurrent leasing up to each Session's `max_in_flight`.
+- Only the oldest unfinished incoming Message per Thread (in accepted `seq` order) competes for a lease. At most one active lease exists per `(receiving Membership incarnation, Thread)` across all Instances.
+- A deferred reply keeps the Thread head and its Session capacity obligation until a terminal outcome or lost lease.
+- A retry of an unfinished head keeps its place ahead of later Messages in that Thread. A terminal outcome (`reply`, `complete`, or Ticket expiry) promotes the next pending Message in that Thread to the ready tail and records the finalized incoming head as `previous_message_id` for the recipient's next Delivery in that Thread (omitted on first use, unthreaded work, or gaps/uncertainty).
+- Total Mailbox depth (`max_mailbox_depth`) continues to count queued, blocked, deferred, and leased items alike.
 
 At-least-once handling means side effects inside an Agent can repeat. An Agent that performs external side effects SHOULD make them idempotent using the Message id.
 

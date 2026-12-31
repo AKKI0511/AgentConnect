@@ -522,9 +522,10 @@ def _field_default(attribute) -> str:
         shown = _FACTORY_TEXT.get(label)
         return f" = {shown}" if shown else ""
     labels = set(attribute.labels)
+    # Griffe can report `self.x = x` as the class default.
     if (
         "instance-attribute" in labels
-        and "class-attribute" not in labels
+        and ("class-attribute" not in labels or str(attribute.value) == attribute.name)
         and "pydantic-field" not in labels
     ):
         return ""

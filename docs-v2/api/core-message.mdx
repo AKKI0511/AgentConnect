@@ -440,6 +440,20 @@ history_complete: bool
 Whether the window includes every earlier retained Message.
 Use Thread history paging when you need more.
 
+<a id="agentconnect-core-message-delivery-previous-message-id"></a>
+
+### `previous_message_id`
+
+```python
+previous_message_id: Optional[Uuid] = None
+```
+
+**Types:** [`Uuid`](/api/core-primitives#agentconnect-core-primitives-uuid).
+
+ID of the previous incoming Message this
+Membership finished in the Thread. Present only when ordered
+delivery is enabled and the Runtime can confirm continuity.
+
 <a id="agentconnect-core-message-is-reply-expected"></a>
 
 ## `is_reply_expected`

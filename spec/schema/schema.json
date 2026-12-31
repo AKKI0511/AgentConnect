@@ -992,6 +992,10 @@
         "history_complete": {
           "type": "boolean",
           "description": "True when the delivered window already contains every earlier retained Message."
+        },
+        "previous_message_id": {
+          "$ref": "#/definitions/Uuid",
+          "description": "Recipient-only Message id of the last finalized incoming head for this receiving Membership incarnation and Thread when `stateful_threads` is enabled. Omitted on first use, for unthreaded work, for stateless Memberships, or when continuity is unknown."
         }
       },
       "required": [
@@ -1778,6 +1782,10 @@
         "delivery_history": {
           "$ref": "#/definitions/DeliveryHistoryForm",
           "description": "How Deliveries to this Session carry Thread history. Omit for `bodies`. `ids` is for an Agent that pages history itself and does not want Message copies on every Delivery."
+        },
+        "stateful_threads": {
+          "type": "boolean",
+          "description": "Opt this Membership into ordered per-Thread incoming Delivery scheduling. Omit for default stateless scheduling. Once a live Membership is created, its mode is fixed across reconnects, offline queues and restarts until removed."
         }
       },
       "required": [
@@ -1907,6 +1915,10 @@
         "spec_version": {
           "$ref": "#/definitions/SpecVersion",
           "description": "Exact public contract version implemented by the Runtime."
+        },
+        "stateful_threads": {
+          "type": "boolean",
+          "description": "Confirms ordered per-Thread incoming Delivery scheduling for this Membership. Included as `true` when enabled; omitted for default stateless Memberships."
         }
       },
       "required": [

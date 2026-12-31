@@ -41,6 +41,7 @@ class CompleteAccepted:
     result: dict[str, Any]
     replay: bool
     events: list[dict[str, Any]]
+    promoted: bool = False
 
 
 class CompleteConflict(Exception):
@@ -84,10 +85,12 @@ async def commit_complete(store: Store, commit: CompleteCommit) -> CompleteAccep
         return CompleteAccepted(result=replay, replay=True, events=[])
 
     while True:
-        ops, result, events = await _plan_complete(store, commit)
+        ops, result, events, promoted = await _plan_complete(store, commit)
         applied = await store.apply(ops)
         if applied.ok:
-            return CompleteAccepted(result=result, replay=False, events=events)
+            return CompleteAccepted(
+                result=result, replay=False, events=events, promoted=promoted
+            )
         if applied.reason == "cas":
             failed = ops[applied.op_index] if applied.op_index is not None else None
             if isinstance(failed, DeleteIfVersion):
@@ -105,7 +108,7 @@ async def commit_complete(store: Store, commit: CompleteCommit) -> CompleteAccep
 
 async def _plan_complete(
     store: Store, commit: CompleteCommit
-) -> tuple[list[StoreOp], dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[list[StoreOp], dict[str, Any], list[dict[str, Any]], bool]:
     complete_record: dict[str, Any] = {}
     if commit.ticket is not None:
         complete_record["ticket_id"] = str(commit.ticket["id"])
@@ -120,13 +123,24 @@ async def _plan_complete(
                 retention_seconds=commit.retention_seconds,
             )
         )
-    ops.extend(
-        mailbox_mod.acknowledge_ops(
-            commit.mailbox_address,
-            commit.mailbox_message_id,
-            commit.mailbox_version,
-        )
+    until = retention_mod.obligation_retain_until(
+        commit.now_ts,
+        horizon_seconds=commit.replay_horizon_seconds,
+        ticket=commit.ticket,
     )
+    try:
+        ack_ops, promoted = await mailbox_mod.plan_acknowledge_ops(
+            store,
+            address=commit.mailbox_address,
+            message_id=commit.mailbox_message_id,
+            version=commit.mailbox_version,
+            lease=commit.lease,
+            now_ts=commit.now_ts,
+            retain_until=until,
+        )
+    except mailbox_mod.LeaseFenced as exc:
+        raise CompleteConflict("lease_expired", str(exc)) from exc
+    ops.extend(ack_ops)
     ops.extend(
         await retention_mod.plan_release_ops(
             store,
@@ -135,11 +149,6 @@ async def _plan_complete(
             ignore=retention_mod.IgnoreOwners(live=True),
         )
     )
-    until = retention_mod.obligation_retain_until(
-        commit.now_ts,
-        horizon_seconds=commit.replay_horizon_seconds,
-        ticket=commit.ticket,
-    )
     ops.extend(mailbox_mod.deactivate_lease_ops(commit.lease, retain_until=until))
     events = list(commit.events)
     if events:
@@ -147,4 +156,4 @@ async def _plan_complete(
         trace_record = await store.get_record(trace_mod.trace_key(trace_id))
         ops.extend(trace_mod.append_event_ops(trace_record, events))
         ops.append(IndexAdd(expiry_mod.TRACES, timestamp_score(until), trace_id))
-    return ops, commit.result, events
+    return ops, commit.result, events, promoted

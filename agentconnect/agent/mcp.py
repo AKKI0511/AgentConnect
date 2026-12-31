@@ -50,9 +50,12 @@ class TeamMcp:
     The bearer grants the full authority of the Agent's Session, including
     operations outside MCP. Share it only with a trusted harness.
 
-    Rebind a cached client when `current` is false or a new binding differs.
-    Copied credentials do not update on reconnect. If a call may have been
-    accepted, check its outcome before retrying.
+    Get fresh headers each turn. For a subprocess that reads credentials
+    at startup, call `team_mcp()` in
+    [`BaseAgent.lifespan`][agentconnect.agent.base.BaseAgent.lifespan].
+    If you manage the client yourself, rebind it when `current` is false
+    or the binding changes. Check the outcome before retrying a call
+    the Team may have accepted.
 
     Examples:
         Inside `BaseAgent.handle`, pass the URL and headers to the harness:

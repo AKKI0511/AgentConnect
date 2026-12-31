@@ -47,6 +47,7 @@ class ReplyAccepted:
     result: dict[str, Any]
     replay: bool
     events: list[dict[str, Any]]
+    promoted: bool = False
 
 
 class ReplyConflict(Exception):
@@ -107,10 +108,12 @@ async def commit_reply(store: Store, commit: ReplyCommit) -> ReplyAccepted:
         raise ReplyConflict("id_conflict", "Message id is already used")
 
     while True:
-        ops, result, events = await _plan_reply(store, commit)
+        ops, result, events, promoted = await _plan_reply(store, commit)
         applied = await store.apply(ops)
         if applied.ok:
-            return ReplyAccepted(result=result, replay=False, events=events)
+            return ReplyAccepted(
+                result=result, replay=False, events=events, promoted=promoted
+            )
         if applied.reason == "exists":
             failed = ops[applied.op_index] if applied.op_index is not None else None
             key = getattr(failed, "key", "")
@@ -149,7 +152,7 @@ def _public_reply_ticket(
 
 async def _plan_reply(
     store: Store, commit: ReplyCommit
-) -> tuple[list[StoreOp], dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[list[StoreOp], dict[str, Any], list[dict[str, Any]], bool]:
     message = dict(commit.reply_message)
     ops: list[StoreOp] = []
     protect = {commit.reply_id, str(commit.ticket["id"])}
@@ -207,18 +210,24 @@ async def _plan_reply(
             retention_seconds=commit.retention_seconds,
         )
     )
-    ops.extend(
-        mailbox_mod.acknowledge_ops(
-            commit.mailbox_address,
-            commit.mailbox_message_id,
-            commit.mailbox_version,
-        )
-    )
     until = retention_mod.obligation_retain_until(
         commit.now_ts,
         horizon_seconds=commit.replay_horizon_seconds,
         ticket=ticket,
     )
+    try:
+        ack_ops, promoted = await mailbox_mod.plan_acknowledge_ops(
+            store,
+            address=commit.mailbox_address,
+            message_id=commit.mailbox_message_id,
+            version=commit.mailbox_version,
+            lease=commit.lease,
+            now_ts=commit.now_ts,
+            retain_until=until,
+        )
+    except mailbox_mod.LeaseFenced as exc:
+        raise ReplyConflict("lease_expired", str(exc)) from exc
+    ops.extend(ack_ops)
     ops.extend(mailbox_mod.deactivate_lease_ops(commit.lease, retain_until=until))
     body_ops, freed = await retention_mod.release_body_deletes(
         store,
@@ -245,4 +254,4 @@ async def _plan_reply(
         trace_record = await store.get_record(trace_mod.trace_key(trace_id))
         ops.extend(trace_mod.append_event_ops(trace_record, events))
         ops.append(IndexAdd(expiry_mod.TRACES, timestamp_score(until), trace_id))
-    return ops, result, events
+    return ops, result, events, promoted

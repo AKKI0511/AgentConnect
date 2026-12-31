@@ -163,6 +163,8 @@ class JoinRequest(SchemaModel):
         identity_proof: Fresh proof of Agent key control for authenticated admission.
         delivery_history: Omit for Message bodies; ids mode leaves Delivery history
             bodies empty and supplies earlier Message ids.
+        stateful_threads: Set to `True` for ordered delivery within each
+            Thread. All workers sharing this Membership must agree.
     """
 
     spec_version: SpecVersion
@@ -174,6 +176,7 @@ class JoinRequest(SchemaModel):
     join_token: Optional[str] = Field(default=None, min_length=1)
     identity_proof: Optional[str] = Field(default=None, min_length=1)
     delivery_history: Optional[DeliveryHistoryForm] = None
+    stateful_threads: Optional[bool] = None
 
 
 class RuntimeLimits(SchemaModel):
@@ -226,6 +229,8 @@ class JoinResult(SchemaModel):
         persistence: Runtime restart guarantee, `volatile` or `durable`.
         limits: Operational limits this Runtime enforces.
         spec_version: Exact public contract version implemented by the Runtime.
+        stateful_threads: `True` confirms ordered delivery within each
+            Thread. Omitted by default.
     """
 
     session_token: SessionToken
@@ -237,6 +242,7 @@ class JoinResult(SchemaModel):
     persistence: PersistenceMode
     limits: RuntimeLimits
     spec_version: SpecVersion
+    stateful_threads: Optional[bool] = None
 
 
 class HeartbeatResult(SchemaModel):

@@ -1,0 +1,18 @@
+team = "coding-team"
+store = "memory"
+embeddings = "auto"
+host = "127.0.0.1"
+port = 9000
+require_join_auth = true
+
+[agents.codex]
+entrypoint = "agents.codex:CodexAgent"
+kwargs.max_in_flight = 4
+
+[agents.cursor]
+entrypoint = "agents.cursor:CursorAgent"
+kwargs.max_in_flight = 4
+
+[agents.claude]
+entrypoint = "agents.claude:ClaudeAgent"
+kwargs.max_in_flight = 4

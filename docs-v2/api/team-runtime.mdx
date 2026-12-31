@@ -605,6 +605,7 @@ join(
     join_token: str | None = None,
     identity_proof: str | None = None,
     delivery_history: DeliveryHistoryForm | None = None,
+    stateful_threads: bool | None = None,
     request: JoinRequest | Mapping[str, object] | None = None,
 ) -> JoinResult
 ```
@@ -639,6 +640,9 @@ None selects bodies. Keep the returned Session token secret.
 * `join_token` ([`str`](https://docs.python.org/3/library/stdtypes.html#str) | None): Credential from `issue_join_token`.
 
 * `identity_proof` ([`str`](https://docs.python.org/3/library/stdtypes.html#str) | None): EdDSA JWT over a join challenge.
+
+* `stateful_threads` ([`bool`](https://docs.python.org/3/library/functions.html#bool) | None): Set to `True` to deliver one message at a time
+  per Thread across workers. Keep this setting on every rejoin.
 
 * `request` ([`JoinRequest`](/api/core-operations#agentconnect-core-operations-joinrequest) | [`Mapping`](https://docs.python.org/3/library/collections.abc.html#collections.abc.Mapping)\[[`str`](https://docs.python.org/3/library/stdtypes.html#str), [`object`](https://docs.python.org/3/library/functions.html#object)] | None): `JoinRequest` or raw mapping supplying the join arguments.
 

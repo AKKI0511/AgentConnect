@@ -24,6 +24,7 @@ uv run --no-sync pytest benchmarks/runtime/test_warm_find.py -q --benchmark-json
 | `test_overlap.py` | Send, lease renewal, and expiry while discovery runs |
 | `test_neural.py` | Real local FastEmbed at 10 and 100; 1,000 is exploratory |
 | `test_stress.py` | 10,000 hashed members; responsiveness only; opt-in |
+| `test_stateful_delivery.py` | 10,000 independent Threads and 2,000 queued follow-ups on memory, Redis and HTTP. Set `AGENTCONNECT_STATEFUL_SCALE=1` and run this file with `pytest -s`. |
 | `request_reply/` | `send` → `lease` → `reply` → `get_result` under concurrency |
 | `public_sdk/` | Deterministic BaseAgent/Team journeys: find, fanout, Thread, reconnect |
 

@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, Protocol, TypeGuard, runtime_checkable
 
@@ -76,6 +77,9 @@ class BaseAgent:
     delivery_history: DeliveryHistoryForm
     """`bodies` includes earlier Message bodies. `ids` includes only their ids."""
 
+    stateful_threads: bool = False
+    """Set to `True` to handle one message at a time in each Thread and use `ctx.thread_state`."""
+
     _session_ttl_hint: float
 
     def __init__(
@@ -89,6 +93,7 @@ class BaseAgent:
         max_in_flight: int = 1,
         delivery_history: DeliveryHistoryForm = "bodies",
         join_token: Optional[str] = None,
+        stateful_threads: Optional[bool] = None,
     ) -> None:
         """Create an Agent that has not joined a Team.
 
@@ -118,11 +123,15 @@ class BaseAgent:
                 A URL join to a Team with `require_join_auth=True` needs
                 this token. `join` on that Team object mints one, bound
                 to this name and DID, when no token is configured.
+            stateful_threads: Handle messages in order within each Thread.
+                All workers sharing a Membership must use the same setting.
+                Defaults to the class setting (`False` on `BaseAgent`).
 
         Raises:
             ValueError: `name` is not a valid Agent name, both `identity`
                 and `identity_path` were passed, `instance_id` is not a
-                UUID, or `max_in_flight` or `delivery_history` is invalid.
+                UUID, or `max_in_flight`, `delivery_history`, or
+                `stateful_threads` is invalid.
         """
         canonical = parse_agent_name(name)
         if canonical is None:
@@ -170,6 +179,11 @@ class BaseAgent:
         if delivery_history not in {"bodies", "ids"}:
             raise ValueError("delivery_history must be 'bodies' or 'ids'")
         self.delivery_history = delivery_history
+        if stateful_threads is None:
+            stateful_threads = self.stateful_threads
+        if type(stateful_threads) is not bool:
+            raise ValueError("stateful_threads must be a boolean")
+        self.stateful_threads = stateful_threads
         self._session: Optional[Session] = None
         self._session_ttl_hint = 300.0
 
@@ -246,9 +260,15 @@ class BaseAgent:
             profile=self.profile,
             max_in_flight=self.max_in_flight,
             delivery_history=self.delivery_history,
+            stateful_threads=self.stateful_threads,
         )
         self._session = session
-        await session.start()
+        try:
+            await session.start()
+        except BaseException:
+            if self._session is session:
+                self._session = None
+            raise
         return self
 
     async def leave(self) -> None:
@@ -520,14 +540,29 @@ class BaseAgent:
         """Return connection details for a trusted MCP harness to act as this Agent.
 
         Join by URL or serve the embedded Team over HTTP. Call this method
-        for each new or resumed turn to reuse the current Session.
+        for each new or resumed turn, or inside [`lifespan`][agentconnect.agent.base.BaseAgent.lifespan]
+        when launching a long-lived harness subprocess.
         For in-process callbacks, use [`team_tools`][agentconnect.agent.base.BaseAgent.team_tools].
 
         Raises:
             SessionError: `unauthorized` if the Agent has no active Session,
                 or `unavailable` if the Team has no HTTP MCP endpoint.
         """
-        return _bind_team_mcp(self)
+        binding = _bind_team_mcp(self)
+        if self._session is not None:
+            self._session._record_lifespan_mcp(binding)
+        return binding
+
+    @asynccontextmanager
+    async def lifespan(self) -> AsyncIterator[None]:
+        """Share a client or subprocess across calls to `handle`.
+
+        Override with `@asynccontextmanager`. Open the resource before
+        `yield` and close it on exit. The SDK runs setup after joining
+        and repeats it when the Session is replaced. If setup calls
+        `team_mcp()`, a change to that binding also restarts the resource.
+        """
+        yield
 
     async def handle(self, message: MailboxMessage, ctx: Context) -> object:
         """Handle one Delivery. Override this.

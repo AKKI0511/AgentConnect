@@ -22,6 +22,30 @@ Inspect the incoming Message and contact teammates while handling it.
 `history` to read recent conversation Messages, and `ask` or `tell`
 to send related work. `get_history` reads older conversation turns.
 
+<a id="agentconnect-agent-context-context-thread-state"></a>
+
+### `thread_state`
+
+<p className="ac-symbol-meta">property</p>
+
+```python
+thread_state: MutableMapping[str, str]
+```
+
+Keep a small value, such as a harness session ID, between turns.
+
+Keys and values are strings. Each Thread can hold up to 4 KiB of
+UTF-8 JSON. Changes last only on this worker and only after the
+Team confirms a successful reply or event completion.
+
+Handle an empty mapping on retries, after eviction or a worker
+change, and whenever continuity is uncertain. Unthreaded messages
+always start empty. Use `get_history()` for shared messages.
+
+**Raises:**
+
+* [`RuntimeError`](https://docs.python.org/3/library/exceptions.html#RuntimeError): The Agent did not enable `stateful_threads = True`.
+
 <a id="agentconnect-agent-context-context-sender"></a>
 
 ### `sender`

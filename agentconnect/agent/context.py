@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from typing import TYPE_CHECKING, Mapping, Optional
 
 from agentconnect.core.message import Delivery, MailboxMessage, Message
@@ -156,11 +157,35 @@ class Context:
         self,
         session: "Session",
         delivery: Delivery,
+        *,
+        thread_state: Optional[MutableMapping[str, str]] = None,
     ) -> None:
         """Attach one leased Delivery. The Session builds this for `handle`."""
         self._session = session
         self._delivery = delivery
         self._deferred: Optional[DeferredReply] = None
+        self._thread_state = thread_state
+
+    @property
+    def thread_state(self) -> MutableMapping[str, str]:
+        """Keep a small value, such as a harness session ID, between turns.
+
+        Keys and values are strings. Each Thread can hold up to 4 KiB of
+        UTF-8 JSON. Changes last only on this worker and only after the
+        Team confirms a successful reply or event completion.
+
+        Handle an empty mapping on retries, after eviction or a worker
+        change, and whenever continuity is uncertain. Unthreaded messages
+        always start empty. Use `get_history()` for shared messages.
+
+        Raises:
+            RuntimeError: The Agent did not enable `stateful_threads = True`.
+        """
+        if self._thread_state is None:
+            raise RuntimeError(
+                "ctx.thread_state requires stateful_threads = True on the agent"
+            )
+        return self._thread_state
 
     @property
     def sender(self) -> str:

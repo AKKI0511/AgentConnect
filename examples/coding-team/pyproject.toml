@@ -1,0 +1,11 @@
+[project]
+name = "agentconnect-coding-team"
+version = "0.0.0"
+requires-python = ">=3.11,<3.15"
+dependencies = ["agentconnect", "openai-codex", "cursor-sdk", "claude-agent-sdk"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+agentconnect = { path = "../../", editable = true }

@@ -42,6 +42,7 @@ class SendCommit:
     thread_limit: int
     wait_ttl: float
     now_ts: str
+    recipient_stateful_threads: bool = False
     parent_thread_id: Optional[str] = None
     events: list[dict[str, Any]] = field(default_factory=list)
 
@@ -232,11 +233,16 @@ async def _plan_send(
     if commit.ticket is not None:
         ops.extend(tickets_mod.insert_ticket_ops(commit.ticket))
     ops.extend(
-        mailbox_mod.enqueue_ops(
+        await mailbox_mod.plan_enqueue_ops(
+            store,
             commit.recipient,
             commit.message_id,
             commit.now_ts,
             max_depth=commit.max_depth,
+            membership_id=commit.recipient_membership_id,
+            thread_id=thread_id if isinstance(thread_id, str) else None,
+            seq=message.get("seq") if isinstance(message.get("seq"), int) else None,
+            stateful_threads=commit.recipient_stateful_threads,
         )
     )
 

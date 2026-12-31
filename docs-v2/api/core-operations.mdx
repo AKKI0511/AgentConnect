@@ -249,6 +249,17 @@ delivery_history: Optional[DeliveryHistoryForm] = None
 Omit for Message bodies; ids mode leaves Delivery history
 bodies empty and supplies earlier Message ids.
 
+<a id="agentconnect-core-operations-joinrequest-stateful-threads"></a>
+
+### `stateful_threads`
+
+```python
+stateful_threads: Optional[bool] = None
+```
+
+Set to `True` for ordered delivery within each
+Thread. All workers sharing this Membership must agree.
+
 <a id="agentconnect-core-operations-runtimelimits"></a>
 
 ## `RuntimeLimits`
@@ -521,6 +532,17 @@ spec_version: SpecVersion
 **Types:** [`SpecVersion`](/api/core-primitives#agentconnect-core-primitives-specversion).
 
 Exact public contract version implemented by the Runtime.
+
+<a id="agentconnect-core-operations-joinresult-stateful-threads"></a>
+
+### `stateful_threads`
+
+```python
+stateful_threads: Optional[bool] = None
+```
+
+`True` confirms ordered delivery within each
+Thread. Omitted by default.
 
 <a id="agentconnect-core-operations-heartbeatresult"></a>
 

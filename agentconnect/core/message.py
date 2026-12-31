@@ -155,6 +155,9 @@ class Delivery(SchemaModel):
         history_ids: Earlier Message ids in ids mode; omitted in bodies mode.
         history_complete: Whether the window includes every earlier retained Message.
             Use Thread history paging when you need more.
+        previous_message_id: ID of the previous incoming Message this
+            Membership finished in the Thread. Present only when ordered
+            delivery is enabled and the Runtime can confirm continuity.
     """
 
     lease_id: Uuid
@@ -164,6 +167,7 @@ class Delivery(SchemaModel):
     history: list[Message]
     history_ids: Optional[list[Uuid]] = None
     history_complete: bool
+    previous_message_id: Optional[Uuid] = None
 
 
 def is_reply_expected(message: Message) -> bool:

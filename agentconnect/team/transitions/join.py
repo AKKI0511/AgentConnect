@@ -119,6 +119,13 @@ async def commit_join(store: Store, plan: JoinPlan) -> JoinAccepted:
                         "name_conflict",
                         "Agent name and DID do not identify the same Membership",
                     )
+                if bool(record.value.get("stateful_threads", False)) != bool(
+                    plan.member.get("stateful_threads", False)
+                ):
+                    raise JoinConflict(
+                        "invalid_request",
+                        "Membership stateful_threads mode cannot change while live",
+                    )
                 plan.member_version = record.version
                 continue
             raise JoinConflict("unauthorized", JOIN_UNAUTH_MESSAGE)

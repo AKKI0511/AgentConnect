@@ -426,6 +426,13 @@ export interface Delivery {
   history_ids?: Uuid[];
   /** True when the delivered window already contains every earlier retained Message. */
   history_complete: boolean;
+  /**
+   * Recipient-only Message id of the last finalized incoming head for this
+   * receiving Membership incarnation and Thread when `stateful_threads` is
+   * enabled. Omitted on first use, for unthreaded work, for stateless
+   * Memberships, or when continuity is unknown.
+   */
+  previous_message_id?: Uuid;
 }
 
 /** Fields shared by every Ticket state. */
@@ -740,6 +747,13 @@ export interface JoinRequest {
    * copies on every Delivery.
    */
   delivery_history?: DeliveryHistoryForm;
+  /**
+   * Opt this Membership into ordered per-Thread incoming Delivery scheduling.
+   * Omit for default stateless scheduling. Once a live Membership is created,
+   * its mode is fixed across reconnects, offline queues and restarts until
+   * removed.
+   */
+  stateful_threads?: boolean;
 }
 
 /** Fixed operational limits a Runtime reports at join. */
@@ -848,6 +862,12 @@ export interface JoinResult {
   limits: RuntimeLimits;
   /** Exact public contract version implemented by the Runtime. */
   spec_version: SpecVersion;
+  /**
+   * Confirms ordered per-Thread incoming Delivery scheduling for this
+   * Membership. Included as `true` when enabled; omitted for default
+   * stateless Memberships.
+   */
+  stateful_threads?: boolean;
 }
 
 /** Result of a successful Session heartbeat. */

@@ -408,6 +408,98 @@
         "content": "draft this",
         "deadline_seconds": "30"
       }
+    },
+    {
+      "id": "join-stateful-threads-valid",
+      "type": "JoinRequest",
+      "accept": true,
+      "instance": {
+        "spec_version": "1.0.0-draft",
+        "name": "reviewer",
+        "agent_did": "did:key:z6MkmEtU9Z7p7G6vbULDgMk8DXCVqW8rNyLMtd2RrAHjLD3m",
+        "profile": {
+          "summary": "Writes short drafts from notes.",
+          "skills": [
+            {
+              "name": "drafting",
+              "description": "Turn notes into a two-paragraph draft."
+            }
+          ]
+        },
+        "stateful_threads": true
+      }
+    },
+    {
+      "id": "join-stateful-threads-string",
+      "type": "JoinRequest",
+      "accept": false,
+      "instance": {
+        "spec_version": "1.0.0-draft",
+        "name": "writer",
+        "agent_did": "did:key:z6MkmEtU9Z7p7G6vbULDgMk8DXCVqW8rNyLMtd2RrAHjLD3m",
+        "profile": {
+          "summary": "Writes short drafts from notes.",
+          "skills": [
+            {
+              "name": "drafting",
+              "description": "Turn notes into a two-paragraph draft."
+            }
+          ]
+        },
+        "stateful_threads": "true"
+      }
+    },
+    {
+      "id": "delivery-previous-message-id-valid",
+      "type": "Delivery",
+      "accept": true,
+      "instance": {
+        "lease_id": "00000000-0000-4000-8000-000000000001",
+        "lease_expires_at": "2026-08-18T15:05:00Z",
+        "attempt": 1,
+        "message": {
+          "id": "00000000-0000-4000-8000-000000000002",
+          "sender": "researcher@content-squad",
+          "sender_did": "did:key:z6MkmEtU9Z7p7G6vbULDgMk8DXCVqW8rNyLMtd2RrAHjLD3m",
+          "recipient": "writer@content-squad",
+          "kind": "request",
+          "content": "work",
+          "created_at": "2026-08-18T15:00:00Z",
+          "trace_id": "00000000-0000-4000-8000-000000000003",
+          "deadline": "2026-08-18T15:10:00Z",
+          "thread_id": "00000000-0000-4000-8000-000000000004",
+          "seq": 2
+        },
+        "history": [],
+        "history_complete": true,
+        "previous_message_id": "00000000-0000-4000-8000-000000000005"
+      }
+    },
+    {
+      "id": "delivery-previous-message-id-not-uuid",
+      "type": "Delivery",
+      "accept": false,
+      "instance": {
+        "lease_id": "00000000-0000-4000-8000-000000000001",
+        "lease_expires_at": "2026-08-18T15:05:00Z",
+        "attempt": 1,
+        "message": {
+          "id": "00000000-0000-4000-8000-000000000002",
+          "sender": "researcher@content-squad",
+          "sender_did": "did:key:z6MkmEtU9Z7p7G6vbULDgMk8DXCVqW8rNyLMtd2RrAHjLD3m",
+          "recipient": "writer@content-squad",
+          "kind": "request",
+          "content": "work",
+          "created_at": "2026-08-18T15:00:00Z",
+          "trace_id": "00000000-0000-4000-8000-000000000003",
+          "deadline": "2026-08-18T15:10:00Z",
+          "thread_id": "00000000-0000-4000-8000-000000000004",
+          "seq": 2
+        },
+        "history": [],
+        "history_complete": true,
+        "previous_message_id": "not-a-uuid"
+      }
     }
   ]
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import time
 from datetime import datetime, timedelta
 from typing import (
     TYPE_CHECKING,
@@ -114,6 +115,7 @@ from agentconnect.team.directory.directory import _MAX_FIND_LIMIT, _Directory
 from agentconnect.team.directory.embedder import EmbeddingsArg, _resolve_embedder
 from agentconnect.team.directory.tokens import EmbeddingSetupError
 from agentconnect.team.errors import IDENTITY_MISSING, TeamError
+from agentconnect.team.hints import EventStream, TicketInterest
 from agentconnect.team.locks import KeyedLock
 from agentconnect.team.store import MemoryStore, Store
 from agentconnect.team.transitions.complete import (
@@ -342,8 +344,8 @@ class Team:
         self._keys = KeyedLock()
         self._waiters: dict[str, list[asyncio.Event]] = {}
         self._session_wake: dict[str, list[asyncio.Event]] = {}
-        self._work_waiters: dict[str, list[asyncio.Event]] = {}
-        self._sse_subscribers: dict[str, list[asyncio.Queue[JsonObject | None]]] = {}
+        self._event_streams: dict[str, list[EventStream]] = {}
+        self._ticket_interest = TicketInterest()
         self._trace_subscribers: list[tuple[str, asyncio.Queue[JsonObject | None]]] = []
         self._local_activity: (
             Callable[[Mapping[str, Any], Mapping[str, Any] | None], None] | None
@@ -483,6 +485,10 @@ class Team:
         """
         await self.stop_serving()
         self._started = False
+        for streams in self._event_streams.values():
+            for stream in streams:
+                stream.close()
+        self._ticket_interest.clear()
         if self._sweep_task is not None:
             self._sweep_task.cancel()
             try:
@@ -508,14 +514,16 @@ class Team:
 
     def _signal_work(self, membership_name: str) -> None:
         """Hint waiting Clients that the Membership Mailbox has work."""
-        for event in list(self._work_waiters.get(membership_name) or ()):
-            event.set()
         for token in list(self._session_tokens_by_member.get(membership_name) or ()):
-            for queue in list(self._sse_subscribers.get(token) or ()):
-                try:
-                    queue.put_nowait({"type": "work_available", "data": {}})
-                except asyncio.QueueFull:
-                    pass
+            for stream in self._event_streams.get(token, ()):
+                stream.put("", {"type": "work_available", "data": {}})
+
+    def _hint_ticket(self, session_token: str, ticket_id: str) -> None:
+        """Tell one Session that a Ticket it read as open has finished."""
+        for stream in self._event_streams.get(session_token, ()):
+            stream.put(
+                ticket_id, {"type": "ticket_ready", "data": {"ticket_id": ticket_id}}
+            )
 
     def _publish_trace_events(
         self, events: Sequence[dict[str, Any]], message: Mapping[str, Any] | None = None
@@ -543,66 +551,31 @@ class Team:
         stored = await trace_mod.append_event(store, event)
         self._publish_trace_events([stored])
 
-    async def _wait_for_work(self, session_token: str, timeout: float = 30.0) -> bool:
-        """Block until this Session's Mailbox has leaseable work, or timeout.
-
-        This is an in-process hint, not a Runtime operation. HTTP Clients
-        use the SSE stream instead. Returns True when work looks available.
-        """
-        event = asyncio.Event()
-        name = ""
-        session = await self._require_session(session_token)
-        name = session["membership_name"]
-        self._work_waiters.setdefault(name, []).append(event)
-        store = self._ensure_started()
-        if await mailbox_mod.has_ready(
-            store,
-            session["address"],
-            utc_now(),
-            membership_id=_membership_id(session),
-            stateful_threads=bool(session.get("stateful_threads", False)),
-        ):
-            event.set()
-        try:
-            await asyncio.wait_for(event.wait(), timeout)
-            return True
-        except asyncio.TimeoutError:
-            return False
-        finally:
-            waiters = self._work_waiters.get(name)
-            if waiters is not None:
-                try:
-                    waiters.remove(event)
-                except ValueError:
-                    pass
-                if not waiters:
-                    self._work_waiters.pop(name, None)
-
-    async def _subscribe_events(
-        self, session_token: str
-    ) -> asyncio.Queue[JsonObject | None]:
-        """Attach an SSE queue to this Session. The caller must unsubscribe."""
+    async def _subscribe_events(self, session_token: str) -> EventStream:
+        """Attach a hint stream to this Session. The caller must unsubscribe."""
         session = await self._require_session(session_token)
         self._session_tokens_by_member.setdefault(
             session["membership_name"], set()
         ).add(session_token)
-        queue: asyncio.Queue[JsonObject | None] = asyncio.Queue(maxsize=32)
-        self._sse_subscribers.setdefault(session_token, []).append(queue)
-        return queue
+        stream = EventStream()
+        self._event_streams.setdefault(session_token, []).append(stream)
+        # Tells the Client the stream is live, so it can reread what it awaits.
+        stream.put("", {"type": "work_available", "data": {}})
+        return stream
 
     async def _unsubscribe_events(
-        self, session_token: str, queue: asyncio.Queue[JsonObject | None]
+        self, session_token: str, stream: EventStream
     ) -> None:
-        """Detach an SSE queue previously returned by ``_subscribe_events``."""
-        queues = self._sse_subscribers.get(session_token)
-        if queues is None:
+        """Detach a stream previously returned by ``_subscribe_events``."""
+        streams = self._event_streams.get(session_token)
+        if streams is None:
             return
         try:
-            queues.remove(queue)
+            streams.remove(stream)
         except ValueError:
             pass
-        if not queues:
-            self._sse_subscribers.pop(session_token, None)
+        if not streams:
+            self._event_streams.pop(session_token, None)
 
     async def join_challenge(self) -> JoinChallenge:
         """Return a short-lived one-time challenge for an identity proof.
@@ -840,6 +813,8 @@ class Team:
     def _notify(self, ticket_id: str) -> None:
         for event in self._waiters.get(ticket_id, []):
             event.set()
+        for token in self._ticket_interest.take(ticket_id, time.monotonic()):
+            self._hint_ticket(token, ticket_id)
 
     def _register_waiter(self, ticket_id: str) -> asyncio.Event:
         event = asyncio.Event()
@@ -989,11 +964,9 @@ class Team:
             if not tokens:
                 self._session_tokens_by_member.pop(name, None)
         self._wake_session(token)
-        for queue in self._sse_subscribers.pop(token, []):
-            try:
-                queue.put_nowait(None)
-            except asyncio.QueueFull:
-                pass
+        self._ticket_interest.drop_session(token)
+        for stream in self._event_streams.pop(token, []):
+            stream.close()
         remaining: list[tuple[str, asyncio.Queue[JsonObject | None]]] = []
         for queued_token, queue in self._trace_subscribers:
             if queued_token == token:
@@ -2248,9 +2221,10 @@ class Team:
             store = self._ensure_started()
             now, now_ts = self._now_pair()
             address = session["address"]
+            previous_leases = session.get("lease_ids") or []
             active = [
                 lease_id
-                for lease_id in session.get("lease_ids") or []
+                for lease_id in previous_leases
                 if await self._lease_still_active(lease_id, now)
             ]
             session["lease_ids"] = active
@@ -2448,7 +2422,8 @@ class Team:
                             detail={"attempt": attempt},
                         )
                     )
-            await self._save_session(session)
+            if active != previous_leases:
+                await self._save_session(session)
             try:
                 return parse_lease_result(
                     projection_mod.public_lease_result({"deliveries": deliveries})
@@ -2916,9 +2891,10 @@ class Team:
     async def get_result(self, session_token: str, ticket_id: str) -> Ticket:
         """Return the Ticket owned by the calling Membership.
 
-        Agent code uses `BaseAgent.get_result`. Pass the Ticket id from `send` (equal to the request Message id).
-        Repeat while `state` is `open`. Ending a `collect="wait"` hold
-        does not cancel work.
+        Agent code uses `BaseAgent.get_result`, which can also wait for the
+        outcome. Pass the Ticket id from `send` (equal to the request Message
+        id). This read returns at once, and `state` may be `open`. Ending a
+        `collect="wait"` hold does not cancel work.
 
         Raises:
             TeamError: The Session is missing (`unauthorized`),
@@ -2930,16 +2906,38 @@ class Team:
             ticket_id = require_uuid(ticket_id, field="ticket_id")
         except ValueError:
             _fail("invalid_request", "ticket_id must be a UUID")
-        ticket = await self._expire_ticket_if_due(ticket_id)
-        if ticket is None:
-            _fail("not_found", "Ticket was not found")
-        if _membership_id(ticket, field="requester_membership_id") != _membership_id(
-            session
+        # A commit that lands during this read must still reach this Session.
+        finished = self._register_waiter(ticket_id)
+        try:
+            store = self._ensure_started()
+            ticket = await tickets_mod.load_ticket(store, ticket_id)
+            if ticket is None:
+                _fail("not_found", "Ticket was not found")
+            if _membership_id(
+                ticket, field="requester_membership_id"
+            ) != _membership_id(session):
+                _fail("not_found", "Ticket was not found")
+            if ticket["state"] == "open" and tickets_mod.deadline_passed(
+                ticket, utc_now()
+            ):
+                # Only the expiry transition must survive cancellation. Shielding
+                # every read would let stalled reads outlive the SDK's read limit.
+                ticket = await asyncio.shield(self._expire_ticket_if_due(ticket_id))
+                if ticket is None:
+                    _fail("not_found", "Ticket was not found")
+            ticket = await tickets_mod.hydrate_ticket(store, ticket)
+            result = parse_ticket(projection_mod.public_ticket(ticket))
+        finally:
+            self._drop_waiter(ticket_id, finished)
+        # Skip a Session that ended while the read was in flight.
+        if result.state == "open" and session_token in (
+            self._session_tokens_by_member.get(session["membership_name"], ())
         ):
-            _fail("not_found", "Ticket was not found")
-        store = self._ensure_started()
-        ticket = await tickets_mod.hydrate_ticket(store, ticket)
-        return parse_ticket(projection_mod.public_ticket(ticket))
+            if finished.is_set():
+                self._hint_ticket(session_token, ticket_id)
+            else:
+                self._ticket_interest.add(session_token, ticket_id, time.monotonic())
+        return result
 
     async def get_history(
         self,
@@ -3298,6 +3296,7 @@ class Team:
     async def _sweep_once(self) -> None:
         store = self._ensure_started()
         now, now_ts = self._now_pair()
+        self._ticket_interest.expire(time.monotonic())
         await auth_mod.sweep_join_state(store, now=now)
         batch = SWEEP_BATCH
         for token in await expiry_mod.due(store, expiry_mod.SESSIONS, now, limit=batch):

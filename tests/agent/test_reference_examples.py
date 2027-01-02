@@ -168,10 +168,11 @@ async def test_ask_and_get_result_fragments_collect_same_work(team: Team) -> Non
             pending = await namespace["_ask_example"]()
             assert pending.state == "open"
             namespace["pending"] = pending
-            assert (await namespace["_result_example"]()).state == "open"
+            # The example waits, so the reply has to land while it does.
+            collecting = asyncio.create_task(namespace["_result_example"]())
             await _until(lambda: writer.ticket_handle is not None)
             await writer.ticket_handle.reply("Release note draft.")
-            ticket = await namespace["_result_example"]()
+            ticket = await asyncio.wait_for(collecting, 10)
         assert ticket.state == "completed"
         assert ticket.id == pending.id
         assert stdout.getvalue().strip()

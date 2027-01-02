@@ -241,8 +241,9 @@ class RuntimeTransport(RuntimeOperations, Protocol):
     def events(self, session_token: SessionToken) -> AsyncIterator[RuntimeEvent]:
         """Yield event objects with `type` and `data` until the stream ends.
 
-        `work_available` is a hint to lease; clients ignore unknown types. Delivery
-        must still work when this stream is absent or interrupted. Propagate caller
+        `work_available` is a hint to lease and `ticket_ready` a hint to read a
+        Ticket; clients ignore unknown types. Delivery and collection must still
+        work when this stream is absent or interrupted. Propagate caller
         cancellation and release stream resources when iteration ends.
         """
 

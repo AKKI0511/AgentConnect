@@ -28,6 +28,7 @@ from agentconnect.agent._thread_state import (
     ThreadStateKey,
     validate_thread_state,
 )
+from agentconnect.agent._ticket_waits import TicketWaits, wait_budget
 from agentconnect.agent.context import Context
 from agentconnect.agent.errors import SessionError
 from agentconnect.core.directory import DirectoryEntry, FindResult
@@ -333,6 +334,7 @@ class Session:
         self._lifespan: Optional[_LifespanRunner] = None
         self._lifespan_needs_recycle = False
         self._thread_state_cache = ThreadStateCache()
+        self._ticket_waits = TicketWaits()
 
     def _has_custom_lifespan(self) -> bool:
         from agentconnect.agent.base import BaseAgent
@@ -427,6 +429,7 @@ class Session:
         """
         self._stopped = True
         self._connected = False
+        self._ticket_waits.close()
         self._wake.set()
         self._renew_wake.set()
         self._dispatch_ready.set()
@@ -697,35 +700,45 @@ class Session:
             lambda token: self._transport.get_profile(token, address)
         )
 
-    async def get_result(self, ticket_id: str) -> Ticket:
-        """Return the current Ticket this Membership opened.
+    async def get_result(self, ticket_id: str, *, wait_seconds: float = 0) -> Ticket:
+        """Return a Ticket this Membership opened, optionally waiting for it.
 
-        Repeatable. Does not consume the result. If `state` is `open`,
-        call again with the same id. Do not send another `ask`. The
-        Ticket includes the request `trace_id`.
+        Repeatable. Does not consume the result, cancel the work, or send
+        it again. The Ticket includes the request `trace_id`.
 
         Args:
             ticket_id: `Ticket.id` from `ask`, equal to the request
                 Message id.
+            wait_seconds: Longest time to wait for a terminal Ticket. Zero
+                reads once. It does not change the work deadline.
 
         Returns:
-            The current Ticket, which may still be `open`.
+            A terminal Ticket or the last `open` snapshot read before timeout.
 
         Raises:
-            SessionError: The Agent is not connected, or this Membership
-                did not open that Ticket.
+            SessionError: The Agent is not connected or leaves while
+                waiting, this Membership did not open that Ticket,
+                `wait_seconds` is invalid, or no Ticket could be read in
+                time (`unavailable`, retryable).
 
         Examples:
             ```python
             pending = await session.ask("writer", "long job", collect="ticket")
-            ticket = await session.get_result(pending.id)
+            ticket = await session.get_result(pending.id, wait_seconds=600)
             if ticket.state == "completed":
                 ticket.response.content
             ```
         """
-        return await self._call(
-            lambda token: self._transport.get_result(token, ticket_id)
-        )
+        budget = wait_budget(wait_seconds)
+
+        async def read() -> Ticket:
+            return await self._call(
+                lambda token: self._transport.get_result(token, ticket_id)
+            )
+
+        if not budget:
+            return await read()
+        return await self._ticket_waits.wait(ticket_id, budget, read)
 
     async def get_history(
         self,
@@ -1054,6 +1067,7 @@ class Session:
         self._capacity.set()
         self._dispatch_ready.clear()
         self._wake.set()
+        self._ticket_waits.recheck()
         if isinstance(self._transport, HttpRuntimeTransport):
             self._transport.configure_wait_hold(parsed.limits.wait_hold_seconds)
         logger.info(
@@ -1180,11 +1194,20 @@ class Session:
                 await asyncio.sleep(0.05)
                 continue
             try:
+                heard = False
                 async for event in self._transport.events(token):
                     if self._stopped:
                         return
+                    if not heard:
+                        # Hints sent while no stream was open are gone.
+                        heard = True
+                        self._ticket_waits.recheck()
                     if event.type == "work_available":
                         self._wake.set()
+                    elif event.type == "ticket_ready":
+                        ticket_id = event.data.get("ticket_id")
+                        if isinstance(ticket_id, str):
+                            self._ticket_waits.hint(ticket_id)
                 # A disconnected transport can end its stream without ever
                 # suspending. Give the heartbeat and pull loops time to recover.
                 await asyncio.sleep(0.05)
@@ -1209,6 +1232,10 @@ class Session:
         while not self._stopped:
             if not self.session_token:
                 await asyncio.sleep(0.05)
+                continue
+            if not self._connected:
+                # A bounded foreground read can time out during a rejoin.
+                await self._reconnect()
                 continue
             if self._lifespan_needs_recycle or self._has_stale_lifespan_mcp():
                 if not await self._recycle_lifespan():
@@ -1334,11 +1361,12 @@ class Session:
             if not in_handler:
                 await self._stop_lifespan()
             if isinstance(self._target, str):
+                # Swap first: a concurrent read must not meet a closed client.
+                stale, self._transport = self._transport, bind_transport(self._target)
                 try:
-                    await self._transport.close()
+                    await stale.close()
                 except Exception:
                     pass
-                self._transport = bind_transport(self._target)
             try:
                 await self._connect_with_retry()
             except SessionError:

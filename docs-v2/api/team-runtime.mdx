@@ -899,9 +899,10 @@ get_result(session_token: str, ticket_id: str) -> Ticket
 
 Return the Ticket owned by the calling Membership.
 
-Agent code uses `BaseAgent.get_result`. Pass the Ticket id from `send` (equal to the request Message id).
-Repeat while `state` is `open`. Ending a `collect="wait"` hold
-does not cancel work.
+Agent code uses `BaseAgent.get_result`, which can also wait for the
+outcome. Pass the Ticket id from `send` (equal to the request Message
+id). This read returns at once, and `state` may be `open`. Ending a
+`collect="wait"` hold does not cancel work.
 
 **Raises:**
 

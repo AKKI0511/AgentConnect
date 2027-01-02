@@ -238,10 +238,12 @@ async def test_redis_concurrent_put_assigns_distinct_versions(redis_store: Redis
     import asyncio
 
     assert await redis_store.insert("k", {"n": 0})
-    await asyncio.gather(*[redis_store.put("k", {"n": i}) for i in range(10)])
+    # One burst larger than the connection pool must queue, not lose writes.
+    count = 80
+    await asyncio.gather(*(redis_store.put("k", {"n": i}) for i in range(count)))
     record = await redis_store.get_record("k")
     assert record is not None
-    assert record.version == 11
+    assert record.version == count + 1
 
 
 @pytest.mark.asyncio

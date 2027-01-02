@@ -1,4 +1,4 @@
-"""HTTP operations and optional SSE work hints for an Agent Session."""
+"""HTTP operations and optional SSE hints for an Agent Session."""
 
 from __future__ import annotations
 
@@ -373,7 +373,7 @@ class HttpRuntimeTransport:
         )
 
     async def events(self, session_token: SessionToken) -> AsyncIterator[RuntimeEvent]:
-        """Read SSE work hints with no finite stream timeout.
+        """Read SSE work and Ticket hints with no finite stream timeout.
 
         Connection errors become `unavailable`. Cancelling or closing the iterator
         releases the stream; this method does not reconnect it. Unknown event types

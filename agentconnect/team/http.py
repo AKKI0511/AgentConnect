@@ -378,9 +378,9 @@ def create_runtime_app(team: Team) -> FastAPI:
 
     @app.get(_HTTP_PREFIX + "/session/events")
     async def session_events(request: Request) -> StreamingResponse:
-        """Stream work hints for this Session."""
+        """Stream work and Ticket hints for this Session."""
         token = _bound_session(request)
-        queue = await team._subscribe_events(token)
+        stream = await team._subscribe_events(token)
 
         async def generate() -> AsyncIterator[str]:
             """Yield SSE frames until the client disconnects."""
@@ -390,7 +390,7 @@ def create_runtime_app(team: Team) -> FastAPI:
                     if await request.is_disconnected():
                         break
                     try:
-                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        event = await asyncio.wait_for(stream.get(), timeout=15.0)
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"
                         continue
@@ -402,7 +402,7 @@ def create_runtime_app(team: Team) -> FastAPI:
                     )
                     yield f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
             finally:
-                await team._unsubscribe_events(token, queue)
+                await team._unsubscribe_events(token, stream)
 
         return StreamingResponse(
             generate(),

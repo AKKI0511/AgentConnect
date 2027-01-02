@@ -290,9 +290,10 @@ Send a request and return a `Ticket`.
 The returned Ticket may still be `open`. Accepted work keeps
 running after this call returns.
 
-Read `content` only when `state` is `completed`. Call `get_result`
-with `id` while `state` is `open`. A `failed` or `expired` Ticket
-has `error`. A `declined` Ticket has no reply body.
+Read `content` only when `state` is `completed`. While `state` is
+`open`, collect it with `get_result(ticket.id, wait_seconds=...)`.
+A `failed` or `expired` Ticket has `error`. A `declined` Ticket has
+no reply body.
 
 **Parameters:**
 
@@ -479,37 +480,44 @@ The entry includes Address, DID, and Profile.
 
 <p className="ac-symbol-meta">async</p>
 ```python
-get_result(ticket_id: str) -> Ticket
+get_result(ticket_id: str, *, wait_seconds: float = 0) -> Ticket
 ```
 
-Return a Ticket this Membership opened.
+Return a Ticket this Membership opened, optionally waiting for it.
 
-The call is repeatable and does not consume the result. When
-`state` is `open`, call again with the same id. Do not send
-another `ask` to collect that work. Read the body with the same
-state checks as `ask`.
+A read never consumes the result. If the wait ends first, keep
+the same ID to check again. Stopping the wait leaves the work
+running.
 
 **Parameters:**
 
 * `ticket_id` ([`str`](https://docs.python.org/3/library/stdtypes.html#str)): `Ticket.id` from `ask`. It equals the request
   Message id.
 
+* `wait_seconds` ([`float`](https://docs.python.org/3/library/stdtypes.html#float)): Zero reads once. A positive finite value waits
+  up to that many seconds without changing the work deadline.
+  Inside `handle`, the Delivery still occupies a worker slot.
+
 **Returns:**
 
-* ([`Ticket`](/api/core-ticket#agentconnect-core-ticket-ticket)): The current Ticket. It can still be `open`.
+* ([`Ticket`](/api/core-ticket#agentconnect-core-ticket-ticket)): A terminal Ticket or the last `open` snapshot read before timeout.
 
 **Raises:**
 
-* [`SessionError`](/api/agent-errors#agentconnect-agent-errors-sessionerror): The Agent has not joined, or this Membership
-  did not open that Ticket.
+* [`SessionError`](/api/agent-errors#agentconnect-agent-errors-sessionerror): `unauthorized` if the Agent has not joined or
+  leaves while waiting, `not_found` if this Membership did
+  not open the Ticket, `invalid_request` for an invalid
+  `wait_seconds`, or retryable `unavailable` if no Ticket
+  could be read within `wait_seconds`.
 
 **Examples:**
 
 In an async application, `agent` is connected and `pending`
-is a Ticket from an earlier `ask`.
+is a Ticket from an earlier `ask(..., collect="ticket")`.
+Collect that same request when you need the answer.
 
 ```python
-ticket = await agent.get_result(pending.id)
+ticket = await agent.get_result(pending.id, wait_seconds=600)
 if ticket.state == "completed":
     print(ticket.content)
 ```

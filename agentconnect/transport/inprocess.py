@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import AsyncIterator, Protocol, runtime_checkable
 
+from agentconnect.core.base import JsonObject
 from agentconnect.core.directory import DirectoryEntry, FindResult
 from agentconnect.core.operations import (
     CompleteResult,
@@ -27,11 +27,17 @@ from agentconnect.core.primitives import Address, SessionToken, Uuid
 from agentconnect.transport.runtime import RuntimeOperations, wrap_runtime_error
 
 
+class _HintStream(Protocol):
+    async def get(self) -> JsonObject | None: ...
+
+
 @runtime_checkable
-class _WorkHints(Protocol):
-    async def _wait_for_work(
-        self, session_token: SessionToken, timeout: float = 30.0
-    ) -> bool: ...
+class _SessionHints(Protocol):
+    async def _subscribe_events(self, session_token: SessionToken) -> _HintStream: ...
+
+    async def _unsubscribe_events(
+        self, session_token: SessionToken, stream: _HintStream
+    ) -> None: ...
 
 
 class InProcessTransport:
@@ -169,26 +175,26 @@ class InProcessTransport:
             raise wrap_runtime_error(exc) from exc
 
     async def events(self, session_token: SessionToken) -> AsyncIterator[RuntimeEvent]:
-        """Yield work hints while the embedded Team makes attempts available.
+        """Yield the embedded Team's work and Ticket hints for this Session.
 
-        Ends when the Session is unauthorized. A Runtime without a work-hint stream
-        can yield nothing; callers still lease work. Cancellation propagates.
+        Ends when the Session is unauthorized or its stream closes. A Runtime without
+        a hint stream can yield nothing; callers still lease work and read Tickets.
+        Cancellation propagates.
         """
-        if not isinstance(self._runtime, _WorkHints):
+        if not isinstance(self._runtime, _SessionHints):
             return
-        while True:
-            try:
-                found = await self._runtime._wait_for_work(session_token, timeout=1.0)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                error = wrap_runtime_error(exc)
-                if error.code == "unauthorized":
-                    return
-                raise error from exc
-            if found:
-                yield RuntimeEvent(type="work_available", data={})
-                await asyncio.sleep(0.05)
+        try:
+            stream = await self._runtime._subscribe_events(session_token)
+        except Exception as exc:
+            error = wrap_runtime_error(exc)
+            if error.code == "unauthorized":
+                return
+            raise error from exc
+        try:
+            while (event := await stream.get()) is not None:
+                yield RuntimeEvent.model_validate(event)
+        finally:
+            await self._runtime._unsubscribe_events(session_token, stream)
 
     async def close(self) -> None:
         """Release no resources; the application owns and stops the embedded Team."""

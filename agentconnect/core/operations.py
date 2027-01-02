@@ -805,7 +805,9 @@ class RuntimeEvent(SchemaModel):
     """Session event whose `type` selects its data shape.
 
     Ignore unknown types. `work_available` has empty data and is a hint to lease;
-    `trace` carries a TraceEvent. Receiving a hint is not required for delivery.
+    `ticket_ready` carries a `ticket_id` and is a hint to read that Ticket;
+    `trace` carries a TraceEvent. Receiving a hint is not required for delivery
+    or collection.
     """
 
     type: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")

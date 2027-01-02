@@ -27,6 +27,7 @@ uv run --no-sync pytest benchmarks/runtime/test_warm_find.py -q --benchmark-json
 | `test_stateful_delivery.py` | 10,000 independent Threads and 2,000 queued follow-ups on memory, Redis and HTTP. Set `AGENTCONNECT_STATEFUL_SCALE=1` and run this file with `pytest -s`. |
 | `request_reply/` | `send` → `lease` → `reply` → `get_result` under concurrency |
 | `public_sdk/` | Deterministic BaseAgent/Team journeys: find, fanout, Thread, reconnect |
+| `ticket_collection/` | 800 bounded `get_result` waits across four workers: hint targeting, reads, lost hints, cleanup. Set `AGENTCONNECT_TICKET_SCALE=1` and run with `pytest -s`. |
 
 Use `make perf` where Make is installed to run the default groups in separate,
 sequential processes. `make perf-stress` runs the 10,000-member probe.

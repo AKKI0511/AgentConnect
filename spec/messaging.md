@@ -130,7 +130,7 @@ The work `deadline` is separate. Ending the hold returns the current Ticket and 
 
 The Runtime wakes that `send` when the Ticket becomes terminal. It does not poll the Ticket while the hold remains. An early timer wakeup is not a result; the Runtime re-checks and returns only when the Ticket is terminal, the hold has elapsed, or the work deadline has expired the Ticket.
 
-When the hold elapses and the Ticket is still `open`, `send` returns that Ticket. The caller then uses `get_result` with the request Message id. A caller that loses its connection during `wait` does the same. A later convenience that waits longer than this hold needs its own deadline, cancellation, and capacity limit; this draft has none.
+When the hold elapses and the Ticket is still `open`, `send` returns that Ticket. The caller then uses `get_result` with the request Message id. A caller that loses its connection during `wait` does the same. A Client MAY wait longer by reading that Ticket again until it is terminal. Such a wait is local to the Client: it sends nothing new, holds no `max_held_waits` slot, and neither extends nor shortens the work deadline. A `ticket_ready` hint on the Session event stream may tell it when to read; `get_result` remains the only source of the result.
 
 `JoinResult.limits.max_held_waits` caps how many `collect=wait` sends one Membership may hold at once. A new `send` with `collect=wait` past that cap fails with `wait_limit` and creates nothing. `busy` remains the Mailbox-full error.
 

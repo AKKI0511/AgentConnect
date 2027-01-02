@@ -27,6 +27,7 @@ Defines:
 - an omitted root deadline uses configurable `work_lifetime_seconds`; the stamped value is a cutoff, not a completion estimate
 - Runtime `send`, Client `ask`, and MCP `ask` share that bounded hold; none of them polls past it for a terminal Ticket
 - `collect=ticket` and an elapsed `wait` hold both return a `TicketedSendResult` whose Ticket may still be `open`
+- a Client may keep waiting by rereading the Ticket; an optional `ticket_ready` Session event carrying only the Ticket id hints when to read, and `get_result` remains the only source of the result
 - an accepted `send` replay after the original deadline returns the retained result; new work with a past deadline is `invalid_request`
 - reply idempotency includes the target request Message id; `lease_id` authorizes the attempt only
 - MCP and Session-bound keyed `ask`/`tell` recover generated Thread and deadline values; changed keyed arguments fail with `id_conflict`

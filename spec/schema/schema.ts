@@ -1443,8 +1443,8 @@ export interface RevokeJoinTokenRequest {
 /**
  * One event pushed on the Session event stream. `type` is open so new event
  * types are added over time; a Client MUST ignore an unknown type. This draft
- * defines `work_available`, whose `data` is `{}`, and `trace`, whose `data`
- * is a `TraceEvent`.
+ * defines `work_available`, whose `data` is `{}`, `ticket_ready`, whose `data`
+ * is `{"ticket_id": "<UUID>"}`, and `trace`, whose `data` is a `TraceEvent`.
  */
 export interface RuntimeEvent {
   /**

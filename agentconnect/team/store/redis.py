@@ -195,21 +195,19 @@ class RedisStore(Store):
         if self._redis is not None:
             return self._redis
         try:
-            from redis.asyncio import Redis
+            from redis.asyncio import BlockingConnectionPool, Redis
         except ImportError as exc:
             raise ImportError(
                 "Redis store requires the redis extra. "
                 "Install with: pip install 'agentconnect[redis]'"
             ) from exc
 
-        # redis-py raises Too many connections at 16 when overlapping apply()
-        # pins WATCH pipelines. 64 covers those bursts; Directory still batches
-        # MGET so ranking cannot open one client per key.
-        self._redis = Redis.from_url(
-            self._url,
-            decode_responses=True,
-            max_connections=64,
+        # WATCH pins a connection. Queue bursts before a write starts so
+        # pool contention never requires replaying an uncertain write.
+        pool = BlockingConnectionPool.from_url(
+            self._url, decode_responses=True, max_connections=64
         )
+        self._redis = Redis.from_pool(pool)
         self._cas = self._redis.register_script(_CAS_LUA)
         self._put = self._redis.register_script(_PUT_LUA)
         self._index_add_if_below = self._redis.register_script(_INDEX_ADD_IF_BELOW_LUA)

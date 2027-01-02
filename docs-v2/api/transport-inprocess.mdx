@@ -219,10 +219,11 @@ events(session_token: SessionToken) -> AsyncIterator[RuntimeEvent]
 
 **Types:** [`SessionToken`](/api/core-primitives#agentconnect-core-primitives-sessiontoken), [`RuntimeEvent`](/api/core-operations#agentconnect-core-operations-runtimeevent).
 
-Yield work hints while the embedded Team makes attempts available.
+Yield the embedded Team's work and Ticket hints for this Session.
 
-Ends when the Session is unauthorized. A Runtime without a work-hint stream
-can yield nothing; callers still lease work. Cancellation propagates.
+Ends when the Session is unauthorized or its stream closes. A Runtime without
+a hint stream can yield nothing; callers still lease work and read Tickets.
+Cancellation propagates.
 
 <a id="agentconnect-transport-inprocess-inprocesstransport-close"></a>
 

@@ -600,6 +600,8 @@ Enqueue cost MUST NOT grow with current depth. The Mailbox stores one document p
 
 A Runtime MAY notify a Session that work is available so the Client can `lease` without polling. This is only a hint. Mailbox and Ticket correctness MUST NOT depend on it; a Client that ignores every notification and polls `lease` loses nothing. The Runtime publishes a hint only after the acceptance transition commits. The notification channel is defined in [bindings/http.md](bindings/http.md).
 
+A Runtime MAY likewise hint a requester Session, after a terminal commit, that a Ticket it read as `open` can be read again. Ticket results and read rights are unchanged: a Client that ignores the hint and calls `get_result` loses nothing.
+
 ## Errors
 
 | Code | Meaning |

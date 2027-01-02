@@ -300,9 +300,10 @@ class BaseAgent:
         The returned Ticket may still be `open`. Accepted work keeps
         running after this call returns.
 
-        Read `content` only when `state` is `completed`. Call `get_result`
-        with `id` while `state` is `open`. A `failed` or `expired` Ticket
-        has `error`. A `declined` Ticket has no reply body.
+        Read `content` only when `state` is `completed`. While `state` is
+        `open`, collect it with `get_result(ticket.id, wait_seconds=...)`.
+        A `failed` or `expired` Ticket has `error`. A `declined` Ticket has
+        no reply body.
 
         Args:
             recipient: Local name or same-Team Address, such as `writer`
@@ -457,36 +458,44 @@ class BaseAgent:
         """
         return await self._require_session().get_entry(address)
 
-    async def get_result(self, ticket_id: str) -> Ticket:
-        """Return a Ticket this Membership opened.
+    async def get_result(self, ticket_id: str, *, wait_seconds: float = 0) -> Ticket:
+        """Return a Ticket this Membership opened, optionally waiting for it.
 
-        The call is repeatable and does not consume the result. When
-        `state` is `open`, call again with the same id. Do not send
-        another `ask` to collect that work. Read the body with the same
-        state checks as `ask`.
+        A read never consumes the result. If the wait ends first, keep
+        the same ID to check again. Stopping the wait leaves the work
+        running.
 
         Args:
             ticket_id: `Ticket.id` from `ask`. It equals the request
                 Message id.
+            wait_seconds: Zero reads once. A positive finite value waits
+                up to that many seconds without changing the work deadline.
+                Inside `handle`, the Delivery still occupies a worker slot.
 
         Returns:
-            The current Ticket. It can still be `open`.
+            A terminal Ticket or the last `open` snapshot read before timeout.
 
         Raises:
-            SessionError: The Agent has not joined, or this Membership
-                did not open that Ticket.
+            SessionError: `unauthorized` if the Agent has not joined or
+                leaves while waiting, `not_found` if this Membership did
+                not open the Ticket, `invalid_request` for an invalid
+                `wait_seconds`, or retryable `unavailable` if no Ticket
+                could be read within `wait_seconds`.
 
         Examples:
             In an async application, `agent` is connected and `pending`
-            is a Ticket from an earlier `ask`.
+            is a Ticket from an earlier `ask(..., collect="ticket")`.
+            Collect that same request when you need the answer.
 
             ```python
-            ticket = await agent.get_result(pending.id)
+            ticket = await agent.get_result(pending.id, wait_seconds=600)
             if ticket.state == "completed":
                 print(ticket.content)
             ```
         """
-        return await self._require_session().get_result(ticket_id)
+        return await self._require_session().get_result(
+            ticket_id, wait_seconds=wait_seconds
+        )
 
     async def get_history(
         self,

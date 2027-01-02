@@ -189,7 +189,7 @@ Other successful retries behave as follows:
 
 A Client MUST NOT blindly retry a request whose acceptance is unknown unless the request has a Message id with the semantics above.
 
-## Work notification stream
+## Session event stream
 
 A Client MAY open:
 
@@ -204,13 +204,18 @@ The stream carries `RuntimeEvent` values, one per SSE event, where the SSE `even
 ```text
 event: work_available
 data: {}
+
+event: ticket_ready
+data: {"ticket_id": "4c1f2a0e-7b9d-4e52-9a3a-2f6c1d8b5e70"}
 ```
 
-`work_available` is the only type defined in this draft and is a hint to call `lease`. New event types are added over time; a Client MUST ignore an event type it does not recognize. The Runtime may send comment lines as keepalives.
+`work_available` is a hint to call `lease`. `ticket_ready` is a hint to call `GET /tickets/{ticket_id}`. New event types are added over time; a Client MUST ignore an event type it does not recognize. The Runtime may send comment lines as keepalives.
 
-The response uses `Content-Type: text/event-stream` and `Cache-Control: no-store`. The Runtime MUST close the stream when the Session is invalidated.
+The Runtime MAY send `ticket_ready` after it commits a terminal state (`completed`, `declined`, `failed`, or `expired`) for a Ticket that this Session recently read as `open`. The data is the Ticket id alone. It MUST NOT send the hint to a Session of another Membership. The hint creates no Mailbox item and carries no result, so the Client reads the Ticket before acting on it. A Runtime MAY forget this interest; a later read of the `open` Ticket renews it.
 
-Lost, duplicated, or delayed stream events do not lose work. A Client can ignore the stream and poll `lease`; Mailbox and Ticket correctness cannot depend on the stream.
+The response uses `Content-Type: text/event-stream` and `Cache-Control: no-store`. The Runtime MUST close the stream when the Session is invalidated, and MAY close it when the reader falls behind.
+
+Lost, duplicated, or delayed stream events do not lose work or results. A Client can ignore the stream and poll `lease` and `GET /tickets/{ticket_id}`; Mailbox and Ticket correctness cannot depend on the stream. A Client waiting on Tickets SHOULD read them again after it reopens the stream and SHOULD also reread at a capped, jittered interval. The Runtime MAY send `work_available` as soon as a stream opens, which tells the Client the stream is live.
 
 ## Trace watch stream
 

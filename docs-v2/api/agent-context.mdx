@@ -253,8 +253,8 @@ Send a request from `handle` and return a `Ticket`.
 The returned Ticket may still be `open`. Accepted work keeps
 running after this call returns.
 
-Read `content` only when `state` is `completed`. Call
-`BaseAgent.get_result` with `id` while `state` is `open`.
+Read `content` only when `state` is `completed`. While `state` is
+`open`, collect it with `BaseAgent.get_result` and `wait_seconds`.
 An open child does not finish the incoming request. Returning
 `None` from `handle` declines it. Use `defer` if your handler
 must return before it can reply.

@@ -286,26 +286,6 @@ async def depth(store: Store, address: str) -> int:
     return await store.index_card(mailbox_index_key(address))
 
 
-async def has_ready(
-    store: Store,
-    address: str,
-    now: datetime,
-    *,
-    membership_id: Optional[str] = None,
-    stateful_threads: bool = False,
-) -> bool:
-    """Return True when at least one Mailbox item can be claimed now."""
-    if stateful_threads and membership_id is not None:
-        ready = await store.index_range(
-            mailbox_ready_key(membership_id),
-            max_score=now.timestamp(),
-            limit=1,
-        )
-        return bool(ready)
-    ready = await ready_ids(store, address, now, limit=1)
-    return bool(ready)
-
-
 async def ready_ids(store: Store, address: str, now: datetime, limit: int) -> list[str]:
     """Return Message ids whose visibility timeout has elapsed, oldest first."""
     if limit <= 0:
